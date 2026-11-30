@@ -208,21 +208,22 @@ class TestDualPortalMachineMaintenanceAuth:
         items = self._daily_items()
         now_ts = int(time.time())
 
-        # 1. VIEWER role in iLance has no submit permission -> 403
-        viewer_tok = _make_ilance_jwt(
+        # 1. Machine-restricted iLance user attempting an unassigned machine -> 403
+        restricted_tok = _make_ilance_jwt(
             {
                 'sub': '69ef00000000000000000001',
                 'entId': '69fe4930b71e67f9e629760f',
-                'role': 'VIEWER',
-                'username': 'ilance_viewer',
+                'role': 'SUPERVISOR',
+                'username': 'ilance_restricted',
+                'assigned_machines': [m2.id],
                 'active': True,
                 'iat': now_ts,
                 'exp': now_ts + 3600,
             }
         )
-        c_viewer = APIClient()
-        c_viewer.credentials(HTTP_AUTHORIZATION=f'Bearer {viewer_tok}')
-        r1 = c_viewer.post(
+        c_restricted = APIClient()
+        c_restricted.credentials(HTTP_AUTHORIZATION=f'Bearer {restricted_tok}')
+        r1 = c_restricted.post(
             '/api/v1/machine-maintenance/data',
             _daily_payload_for_items(m1.id, items, seed_offset=5),
             format='multipart',
@@ -535,3 +536,134 @@ class TestDualPortalMachineMaintenanceAuth:
         assert w_data['submitted_by_role'] == 'FIELD_ENGINEER'
         assert w_data['user_source'] == 'ILANCE'
         assert w_data['authenticated_username'] == 'ilance_fe_weekly'
+
+    @override_settings(ILANCE_JWT_SECRET=TEST_ILANCE_SECRET)
+    def test_all_roles_and_future_roles_submit_across_all_calendar_frequencies(
+        self, seeded_masters, users, vendors, machines, make_auth_client
+    ):
+        from apps.hero_integration.models import HeroMachine
+        from apps.maintenance.models import (
+            ChecklistFrequencyMapping,
+            MaintenanceCategoryMaster,
+            MaintenanceFrequencyMaster,
+        )
+
+        v1, v2 = vendors
+        m1, _ = machines
+        cat = MaintenanceCategoryMaster.objects.filter(is_active=True, is_checkable=True).first()
+        now_ts = int(time.time())
+
+        # Create active items for all 6 calendar frequencies
+        freq_items = {}
+        for idx, (fcode, fname, idays) in enumerate([
+            ('DAILY', 'Daily', 1),
+            ('WEEKLY', 'Weekly', 7),
+            ('EVERY_15_DAYS', 'Every 15 Days', 15),
+            ('MONTHLY', 'Monthly', 30),
+            ('QUARTERLY', 'Quarterly', 90),
+            ('YEARLY', 'Yearly', 365),
+        ]):
+            f_obj, _ = MaintenanceFrequencyMaster.objects.update_or_create(
+                code=fcode,
+                defaults={'name': fname, 'interval_days': idays, 'sort_order': idx + 1, 'is_active': True},
+            )
+            if fcode == 'DAILY':
+                freq_items[fcode] = self._daily_items()
+            else:
+                it = MaintenanceChecklistMaster.objects.create(
+                    item_code=f'PM-ALL-{fcode}',
+                    category=cat,
+                    description=f'{fname} Universal Role Check',
+                    requires_photo=True,
+                    is_active=True,
+                )
+                ChecklistFrequencyMapping.objects.create(checklist_item=it, frequency=f_obj, is_active=True)
+                freq_items[fcode] = [it]
+
+        # Test all required roles + brand new future role (each on its own authorized machine so duplicate rules stay valid)
+        hero_roles = [
+            ('ADMIN', users['admin'], 'DAILY'),
+            ('OPERATOR', users['operator'], 'WEEKLY'),
+            ('FIELD_ENGINEER', users['fe'], 'EVERY_15_DAYS'),
+            ('AREA_MANAGER', users['am'], 'MONTHLY'),
+            ('VENDOR', HeroUser.objects.create(username='allrole_vendor', role='VENDOR', vendor=v1, is_active=True), 'QUARTERLY'),
+            ('SUPERVISOR', HeroUser.objects.create(username='allrole_supervisor', role='SUPERVISOR', is_active=True), 'YEARLY'),
+            ('VIEWER', HeroUser.objects.create(username='allrole_viewer', role='VIEWER', is_active=True), 'WEEKLY'),
+            ('FUTURE_QUALITY_ENGINEER', HeroUser.objects.create(username='allrole_future', role='FUTURE_QUALITY_ENGINEER', is_active=True), 'MONTHLY'),
+        ]
+
+        for r_idx, (expected_role, hero_user, fcode) in enumerate(hero_roles):
+            if expected_role == 'VENDOR':
+                HeroVendorAssignment.objects.get_or_create(user=hero_user, vendor=v1, is_active=True)
+            machine = m1 if expected_role in ('OPERATOR', 'VENDOR') else HeroMachine.objects.create(
+                vendor=v2,
+                serial_number=f'SN-ROLE-{r_idx}',
+                machine_chassis_no=f'CH-ROLE-{r_idx}',
+                code=f'MR-{r_idx:02d}',
+                name=f'Role Machine {r_idx}',
+                is_commissioned=True,
+            )
+            items = freq_items[fcode]
+            c = make_auth_client(hero_user)
+            payload = {
+                'machine_id': str(machine.id),
+                'frequency': fcode,
+                'hour_meter_reading': f'{500 + r_idx}.0',
+                'capture_source': 'CAMERA',
+                'responses': json.dumps([
+                    {'checklist_item_id': it.id, 'status': 'COMPLETED', 'remarks': 'OK'} for it in items
+                ]),
+                **{
+                    f'photo_{it.id}': make_test_image(color=(r_idx * 25 + i * 11, 140, 200 - r_idx * 15), filename=f'ar_{r_idx}_{i}.png')
+                    for i, it in enumerate(items)
+                },
+            }
+            res = c.post('/api/v1/machine-maintenance/data', payload, format='multipart')
+            assert res.status_code == 201, f"HERO role {expected_role} failed on {fcode}: {res.content}"
+            d = res.json()['data']
+            assert d['user_source'] == 'HERO'
+            assert d['submitted_by_role'] == expected_role
+
+        # Also verify iLance future/custom role submits cleanly on QUARTERLY
+        future_ilance_tok = _make_ilance_jwt(
+            {
+                'sub': '69ef_future_role_001',
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'NEW_REGION_COORDINATOR',
+                'username': 'ilance_coordinator',
+                'active': True,
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            }
+        )
+        m_il = HeroMachine.objects.create(
+            vendor=v1,
+            serial_number='SN-IL-FUTURE',
+            machine_chassis_no='CH-IL-FUTURE',
+            code='MR-ILF',
+            name='iLance Future Role Machine',
+            is_commissioned=True,
+        )
+        ic = APIClient()
+        ic.credentials(HTTP_AUTHORIZATION=f'Bearer {future_ilance_tok}')
+        q_items = freq_items['QUARTERLY']
+        res_il = ic.post(
+            '/api/v1/machine-maintenance/data',
+            {
+                'machine_id': str(m_il.id),
+                'frequency': 'QUARTERLY',
+                'hour_meter_reading': '910.0',
+                'capture_source': 'CAMERA',
+                'responses': json.dumps([
+                    {'checklist_item_id': it.id, 'status': 'COMPLETED', 'remarks': 'OK'} for it in q_items
+                ]),
+                **{
+                    f'photo_{it.id}': make_test_image(color=(180, 90, 45), filename=f'il_fut_{i}.png')
+                    for i, it in enumerate(q_items)
+                },
+            },
+            format='multipart',
+        )
+        assert res_il.status_code == 201, res_il.content
+        assert res_il.json()['data']['user_source'] == 'ILANCE'
+        assert res_il.json()['data']['submitted_by_role'] == 'NEW_REGION_COORDINATOR'

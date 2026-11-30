@@ -47,16 +47,31 @@ class TestMobileApkApis:
         assert d['eligible'] is True
         assert d['checks']['role_authorized'] is True
 
-        # Read-only VIEWER checking DAILY -> eligible=False (role_authorized=False)
+        # Any active authenticated user (including VIEWER or a brand-new role) is eligible when machine-authorized
         from apps.hero_integration.models import HeroUser
         viewer_u = HeroUser.objects.create(username='apk_viewer_check', role='VIEWER', is_active=True)
-        res_inelig = client.get(
+        res_viewer = client.get(
             f'/api/v1/machine-maintenance/check?machine_id={m1.id}&user_id={viewer_u.id}&frequency=DAILY'
         )
-        assert res_inelig.status_code == 200
-        d_viewer = res_inelig.json()['data']
-        assert d_viewer['eligible'] is False
-        assert d_viewer['checks']['role_authorized'] is False
+        assert res_viewer.status_code == 200
+        d_viewer = res_viewer.json()['data']
+        assert d_viewer['eligible'] is True
+        assert d_viewer['checks']['role_authorized'] is True
+
+        future_u = HeroUser.objects.create(username='apk_future_role_check', role='FUTURE_QA_ROLE', is_active=True)
+        res_future = client.get(
+            f'/api/v1/machine-maintenance/check?machine_id={m1.id}&user_id={future_u.id}&frequency=DAILY'
+        )
+        assert res_future.status_code == 200
+        assert res_future.json()['data']['eligible'] is True
+
+        # Cross-vendor operator remains blocked for machine m1
+        res_vendor_block = client.get(
+            f'/api/v1/machine-maintenance/check?machine_id={m1.id}&user_id={users["operator_beta"].id}&frequency=DAILY'
+        )
+        assert res_vendor_block.status_code == 200
+        assert res_vendor_block.json()['data']['eligible'] is False
+        assert res_vendor_block.json()['data']['checks']['vendor_authorized'] is False
 
         # Field Engineer checking 100_HOURS -> eligible=True
         res_fe = client.get(

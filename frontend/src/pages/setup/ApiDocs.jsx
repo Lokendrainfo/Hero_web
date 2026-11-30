@@ -770,9 +770,9 @@ const ENDPOINTS_CATALOG = [
           'Base64 image/video strings inside JSON and non-camera capture_source values (e.g. GALLERY) are rejected.',
         ],
         validationRules: [
-          'Supports both HERO Portal users and iLance Portal users via Bearer JWT (auto-detected by issuer/claims without requiring duplicate HERO accounts) and service X-API-Key (with explicit user_id + user_source).',
-          'For Bearer JWT authentication, client-supplied user_id or user_source values cannot override the authenticated token identity; mismatches return 403.',
-          'HERO operators preserve active HERO machine/vendor operator assignment checks; authorized iLance users are evaluated against iLance role and vendor/machine hierarchy permissions.',
+          'Any valid authenticated HERO or iLance user—regardless of role—can submit maintenance data via Bearer JWT (auto-detected by issuer/claims without requiring duplicate HERO accounts) or service X-API-Key (with explicit user_id + user_source).',
+          'For Bearer JWT authentication, client-supplied user_id, user_source, or role values cannot override the authenticated token identity; mismatches return 403.',
+          'HERO operators preserve active HERO machine/vendor operator assignment checks; all authenticated HERO and iLance users remain subject to machine-level access, vendor isolation, and active activity validation.',
           'All mandatory visible non-EVIDENCE_ONLY questions must be answered; EVIDENCE_ONLY items validate configured mandatory/conditional photo, video, and GPS requirements without requiring a text/option answer.',
           'Schedule window honours configured Buffer Days (0-365 on non-Daily frequencies); Buffer Days never grant extra submission slots when allow_duplicate_in_same_slot is false (duplicates return 409).',
           'Conditional photos, videos, and GPS requirements are evaluated server-side from selected answers; geofenced GPS rules (CIRCLE or POLYGON) reject out-of-bounds coordinates with 400.',

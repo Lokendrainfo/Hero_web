@@ -37,28 +37,22 @@ class TestRoleBasedAccess:
             assert make_auth_client(users[non_admin]).get('/api/v1/pm/admin/checklist-items/').status_code == 403
         assert make_auth_client(users['admin']).get('/api/v1/pm/admin/checklist-items/').status_code == 200
 
-    def test_readonly_viewer_cannot_submit_and_admin_retains_config_access(
+    def test_any_authenticated_role_including_viewer_and_future_role_can_access_frequencies(
         self, seeded_masters, users, machines, make_auth_client
     ):
         m1, _ = machines
-        viewer = HeroUser.objects.create(username='pm_readonly_viewer', role='VIEWER', is_active=True)
-        viewer_client = make_auth_client(viewer)
+        viewer = HeroUser.objects.create(username='pm_viewer_allowed', role='VIEWER', is_active=True)
+        supervisor = HeroUser.objects.create(username='pm_supervisor_allowed', role='SUPERVISOR', is_active=True)
+        future_role = HeroUser.objects.create(username='pm_future_role_user', role='FUTURE_INSPECTOR_X', is_active=True)
 
-        freq_res = viewer_client.get('/api/v1/pm/frequencies/')
-        assert freq_res.status_code == 200
-        assert freq_res.json()['data']['role_info']['submittable_frequencies'] == []
-
-        res = viewer_client.post(
-            '/api/v1/pm/submissions/',
-            {
-                'machine_id': m1.id,
-                'frequency': 'DAILY',
-                'hour_meter_reading': 250,
-                'responses': [],
-            },
-            format='json',
-        )
-        assert res.status_code == 403
+        for usr in (viewer, supervisor, future_role):
+            c = make_auth_client(usr)
+            freq_res = c.get('/api/v1/pm/frequencies/')
+            assert freq_res.status_code == 200
+            role_info = freq_res.json()['data']['role_info']
+            assert 'DAILY' in role_info['submittable_frequencies']
+            assert c.get('/api/v1/pm/checklist/?frequency=DAILY').status_code == 200
+            assert c.get('/api/v1/pm/admin/checklist-items/').status_code == 403
 
     def test_vendor_isolation_blocks_other_vendor_machine(self, seeded_masters, users, machines, make_auth_client):
         m1, m2 = machines

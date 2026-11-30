@@ -1,53 +1,18 @@
 from rest_framework import permissions
 
-SUBMIT_CAPABLE_PM_ROLES = {
-    'ADMIN',
-    'SUPER_ADMIN',
-    'AREA_MANAGER',
-    'FIELD_ENGINEER',
-    'OPERATOR',
-    'VENDOR',
-    'VENDOR_ADMIN',
-}
-
 ROLE_ALIASES = {
     'FE': 'FIELD_ENGINEER',
     'FIELD ENGINEER': 'FIELD_ENGINEER',
     'FIELD_ENGINEER': 'FIELD_ENGINEER',
-    'FIELD_SUPERVISOR': 'FIELD_ENGINEER',
-    'SUPERVISOR': 'FIELD_ENGINEER',
-    'ENGINEER': 'FIELD_ENGINEER',
-    'L2': 'FIELD_ENGINEER',
-    'L2_USER': 'FIELD_ENGINEER',
     'AM': 'AREA_MANAGER',
     'AREA MANAGER': 'AREA_MANAGER',
     'AREA_MANAGER': 'AREA_MANAGER',
-    'PROJECT_MANAGER': 'AREA_MANAGER',
-    'MANAGER': 'AREA_MANAGER',
-    'REGIONAL_MANAGER': 'AREA_MANAGER',
-    'L4': 'AREA_MANAGER',
-    'L4_USER': 'AREA_MANAGER',
     'OP': 'OPERATOR',
     'OPERATOR': 'OPERATOR',
     'MACHINE_OPERATOR': 'OPERATOR',
-    'VENDOR_OPERATOR': 'OPERATOR',
-    'VENDOR OPERATOR': 'OPERATOR',
-    'VENDOR_TRACKER': 'OPERATOR',
-    'VENDOR TRACKER': 'OPERATOR',
-    'MAINTENANCE_ENGINEER': 'OPERATOR',
-    'TECHNICIAN': 'OPERATOR',
-    'SURVEYOR': 'OPERATOR',
-    'L1': 'OPERATOR',
-    'L1_USER': 'OPERATOR',
     'ADMIN': 'ADMIN',
     'SUPER_ADMIN': 'SUPER_ADMIN',
     'SUPER ADMIN': 'SUPER_ADMIN',
-    'ENTERPRISE_ADMIN': 'ADMIN',
-    'READ_ONLY': 'VIEWER',
-    'READONLY': 'VIEWER',
-    'AUDITOR': 'VIEWER',
-    'GUEST': 'VIEWER',
-    'UNAUTHORIZED': 'VIEWER',
 }
 
 
@@ -122,54 +87,30 @@ def get_primary_pm_role(user) -> str:
 
 def user_has_pm_submit_permission(user) -> bool:
     """
-    Checks actual user account authorization to submit maintenance (independent of manual role-frequency tables).
-    Read-only roles (e.g. VIEWER / AUDITOR / GUEST / UNAUTHORIZED) and accounts with explicit
-    `can_submit_maintenance=False` are rejected.
+    Any active authenticated HERO or iLance user is eligible to submit PM data
+    regardless of their role (subject to machine/activity/evidence validations).
+    No hardcoded role allowlist or denylist is applied.
     """
-    if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
-        return False
-    if getattr(user, 'can_submit_maintenance', True) is False:
-        return False
-    if is_pm_admin(user):
-        return True
-    role_codes = set(get_user_role_codes(user))
-    return bool(role_codes & SUBMIT_CAPABLE_PM_ROLES)
+    return bool(user and getattr(user, 'is_authenticated', False) and getattr(user, 'is_active', False))
 
 
 def get_user_allowed_frequencies(user, for_submit: bool = False) -> list[str]:
     from apps.maintenance.models import MaintenanceFrequencyMaster
 
-    if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
+    if not user_has_pm_submit_permission(user):
         return []
 
-    if for_submit and not user_has_pm_submit_permission(user):
-        return []
-
-    codes = list(
+    return list(
         MaintenanceFrequencyMaster.objects.filter(is_active=True)
         .order_by('sort_order', 'id')
         .values_list('code', flat=True)
     )
-    explicit_freqs = getattr(user, 'explicit_frequencies', None)
-    if for_submit and explicit_freqs is not None:
-        allowed_set = {str(f).strip().upper() for f in explicit_freqs}
-        codes = [c for c in codes if c.upper() in allowed_set]
-    return codes
 
 
 def user_can_access_frequency(user, frequency_code: str, for_submit: bool = False) -> bool:
     if not frequency_code:
         return False
-    if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
-        return False
-    if for_submit and not user_has_pm_submit_permission(user):
-        return False
-    norm_freq = str(frequency_code).strip().upper()
-    explicit_freqs = getattr(user, 'explicit_frequencies', None)
-    if for_submit and explicit_freqs is not None:
-        if norm_freq not in [str(f).strip().upper() for f in explicit_freqs]:
-            return False
-    return True
+    return user_has_pm_submit_permission(user)
 
 
 def can_review_submission(user) -> bool:
