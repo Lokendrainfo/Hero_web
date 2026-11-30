@@ -906,3 +906,34 @@ class TestDualPortalMachineMaintenanceAuth:
         assert web_sub_res.json()['data']['user_id'] == '6a95114cf475d920736bd827'
         assert web_sub_res.json()['data']['user_source'] == 'ILANCE'
         assert web_sub_res.json()['data']['submitted_by_id'] is None
+        assert web_sub_res.json()['data']['responses'][0]['user_id'] == '6a95114cf475d920736bd827'
+        assert web_sub_res.json()['data']['responses'][0]['user_source'] == 'ILANCE'
+
+        # Check endpoint with HERO JWT passing external_user_id and with iLance Bearer JWT
+        hero_chk = hero_jwt.get(
+            f'/api/v1/machine-maintenance/check?machine_id={m_h.id}&user_id=6a95114cf475d920736bd827&frequency=DAILY'
+        )
+        assert hero_chk.status_code == 200, hero_chk.content
+        assert hero_chk.json()['data']['user']['id'] == 1025
+        assert hero_chk.json()['data']['user']['external_user_id'] == '6a95114cf475d920736bd827'
+        assert hero_chk.json()['data']['user']['user_source'] == 'HERO'
+
+        il_chk = c_il24.get(
+            f'/api/v1/machine-maintenance/check?machine_id={m_il_web.id}&user_id=6a95114cf475d920736bd827&frequency=DAILY'
+        )
+        assert il_chk.status_code == 200, il_chk.content
+        assert il_chk.json()['data']['user']['id'] == '6a95114cf475d920736bd827'
+        assert il_chk.json()['data']['user']['user_source'] == 'ILANCE'
+
+        spoof_chk = c_il24.get(
+            f'/api/v1/machine-maintenance/check?machine_id={m_il_24.id}&user_id=1025&frequency=DAILY'
+        )
+        assert spoof_chk.status_code == 403
+
+        # Audit logs expose string iLance user_id and user_source without assuming int actor_id
+        audit_res = c_il24.get(f'/api/v1/pm/audit-logs/?machine_id={m_il_web.id}')
+        assert audit_res.status_code == 200, audit_res.content
+        audit_rows = audit_res.json()['data']
+        assert len(audit_rows) >= 1
+        assert audit_rows[0]['user_id'] == '6a95114cf475d920736bd827'
+        assert audit_rows[0]['user_source'] == 'ILANCE'

@@ -474,6 +474,7 @@ def check_machine_maintenance_eligibility(request, query_params: dict) -> dict:
         "machine": machine_payload,
         "user": {
             "id": target_user.id,
+            "external_user_id": getattr(target_user, 'external_user_id', None) or str(target_user.id),
             "user_source": get_user_source(target_user),
             "username": target_user.username,
             "name": target_user.get_display_name(),
@@ -1052,22 +1053,28 @@ def get_mobile_maintenance_list(request, query_params: dict) -> dict:
         },
         "authenticated_operator": (
             {
-                "id": operator_user.id,
-                "username": operator_user.username,
-                "name": operator_user.get_display_name(),
-                "role": get_primary_pm_role(operator_user),
+                "id": op_principal.id,
+                "external_user_id": getattr(op_principal, 'external_user_id', None) or str(op_principal.id),
+                "user_source": get_user_source(op_principal),
+                "username": op_principal.username,
+                "name": op_principal.get_display_name(),
+                "role": get_primary_pm_role(op_principal),
             }
-            if operator_user is not None
-            else (
-                {
-                    "id": request.user.id,
-                    "username": request.user.username,
-                    "name": request.user.get_display_name(),
-                    "role": get_primary_pm_role(request.user),
-                }
-                if getattr(request, 'user', None) and getattr(request.user, 'is_authenticated', False) and not is_pm_admin(request.user)
-                else None
+            if (
+                op_principal := (
+                    operator_user
+                    if operator_user is not None
+                    else (
+                        request.user
+                        if getattr(request, 'user', None)
+                        and getattr(request.user, 'is_authenticated', False)
+                        and not is_pm_admin(request.user)
+                        else None
+                    )
+                )
             )
+            is not None
+            else None
         ),
         "machine": machine_info,
         "machines": authorized_machines,

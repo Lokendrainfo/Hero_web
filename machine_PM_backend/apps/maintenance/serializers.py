@@ -181,6 +181,13 @@ class ChecklistVideoRequirementSerializer(serializers.ModelSerializer):
         ]
 
 
+def _format_portal_user_id(int_id, str_user_id, source):
+    """Returns int ID for HERO records and non-integer string ID for iLance records."""
+    if source == 'HERO' and int_id is not None:
+        return int_id
+    return str_user_id or (str(int_id) if int_id is not None else '')
+
+
 class MaintenancePhotoAttachmentSerializer(serializers.ModelSerializer):
     uploaded_by_name = serializers.SerializerMethodField()
     checklist_description = serializers.CharField(source='checklist_item.description', read_only=True)
@@ -208,9 +215,7 @@ class MaintenancePhotoAttachmentSerializer(serializers.ModelSerializer):
         ]
 
     def get_user_id(self, obj):
-        if obj.uploaded_by_source == 'HERO' and obj.uploaded_by_id is not None:
-            return obj.uploaded_by_id
-        return obj.uploaded_by_user_id or (str(obj.uploaded_by_id) if obj.uploaded_by_id is not None else '')
+        return _format_portal_user_id(obj.uploaded_by_id, obj.uploaded_by_user_id, obj.uploaded_by_source)
 
     def get_uploaded_by_name(self, obj):
         if obj.submission and obj.submission.submitted_by_name:
@@ -259,9 +264,7 @@ class MaintenanceVideoAttachmentSerializer(serializers.ModelSerializer):
         ]
 
     def get_user_id(self, obj):
-        if obj.uploaded_by_source == 'HERO' and obj.uploaded_by_id is not None:
-            return obj.uploaded_by_id
-        return obj.uploaded_by_user_id or (str(obj.uploaded_by_id) if obj.uploaded_by_id is not None else '')
+        return _format_portal_user_id(obj.uploaded_by_id, obj.uploaded_by_user_id, obj.uploaded_by_source)
 
     def get_view_url(self, obj):
         return f"/api/v1/machine-maintenance/videos/{obj.id}"
@@ -286,9 +289,7 @@ class MaintenanceLocationAttachmentSerializer(serializers.ModelSerializer):
         ]
 
     def get_user_id(self, obj):
-        if obj.captured_by_source == 'HERO' and obj.captured_by_id is not None:
-            return obj.captured_by_id
-        return obj.captured_by_user_id or (str(obj.captured_by_id) if obj.captured_by_id is not None else '')
+        return _format_portal_user_id(obj.captured_by_id, obj.captured_by_user_id, obj.captured_by_source)
 
 
 class MaintenanceChecklistResponseSerializer(serializers.ModelSerializer):
@@ -303,6 +304,8 @@ class MaintenanceChecklistResponseSerializer(serializers.ModelSerializer):
     remarks_hint = serializers.CharField(source='checklist_item.remarks', read_only=True)
     service_interval = serializers.CharField(source='checklist_item.service_interval', read_only=True)
     category_code = serializers.CharField(source='checklist_item.category.code', read_only=True)
+    user_id = serializers.SerializerMethodField()
+    user_source = serializers.CharField(source='responded_by_source', read_only=True)
 
     class Meta:
         model = MaintenanceChecklistResponse
@@ -312,9 +315,14 @@ class MaintenanceChecklistResponseSerializer(serializers.ModelSerializer):
             'config_version_snapshot', 'sections_snapshot', 'questions_snapshot',
             'photo_requirements_snapshot', 'video_requirements_snapshot', 'location_requirements_snapshot',
             'remarks_hint', 'service_interval',
-            'responded_by_id', 'responded_at', 'photo_id', 'photo_url', 'photo_hash',
+            'user_id', 'user_source',
+            'responded_by_id', 'responded_by_user_id', 'responded_by_source', 'responded_at',
+            'photo_id', 'photo_url', 'photo_hash',
             'captured_at', 'photo', 'photos', 'videos', 'locations',
         ]
+
+    def get_user_id(self, obj):
+        return _format_portal_user_id(obj.responded_by_id, obj.responded_by_user_id, obj.responded_by_source)
 
     def _first_photo(self, obj):
         atts = list(obj.photo_attachments.all())
@@ -412,12 +420,19 @@ class MaintenanceSubmissionDetailSerializer(MaintenanceSubmissionListSerializer)
 
 
 class MaintenanceAuditLogSerializer(serializers.ModelSerializer):
+    user_id = serializers.SerializerMethodField()
+    user_source = serializers.CharField(source='actor_source', read_only=True)
+
     class Meta:
         model = MaintenanceAuditLog
         fields = [
             'id', 'entity_type', 'entity_id', 'action',
+            'user_id', 'user_source',
             'actor_id', 'actor_user_id', 'actor_source', 'actor_username', 'actor_role',
             'machine_id', 'frequency_code', 'details',
             'ip_address', 'created_at',
         ]
+
+    def get_user_id(self, obj):
+        return _format_portal_user_id(obj.actor_id, obj.actor_user_id, obj.actor_source)
 
