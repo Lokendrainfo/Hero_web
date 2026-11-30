@@ -6,6 +6,10 @@ import dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 dotenv.load_dotenv(BASE_DIR / '.env')
+_hero_backend_env = BASE_DIR.parent / 'backend' / '.env'
+if _hero_backend_env.exists():
+    # Fallback for shared ILYNC/ILANCE integration variables without overriding PM settings
+    dotenv.load_dotenv(_hero_backend_env, override=False)
 
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-hero-web-enterprise-secret-key-2026')
 DEBUG = os.environ.get('DEBUG', 'True') == 'True'

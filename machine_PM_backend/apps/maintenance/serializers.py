@@ -188,7 +188,8 @@ class MaintenancePhotoAttachmentSerializer(serializers.ModelSerializer):
     machine_number = serializers.SerializerMethodField()
     view_url = serializers.SerializerMethodField()
     checklist_response_id = serializers.IntegerField(source='response_id', read_only=True)
-    user_id = serializers.IntegerField(source='uploaded_by_id', read_only=True)
+    user_id = serializers.SerializerMethodField()
+    user_source = serializers.CharField(source='uploaded_by_source', read_only=True)
     photo_filename = serializers.CharField(source='original_filename', read_only=True)
     mime_type = serializers.CharField(source='content_type', read_only=True)
     image_hash = serializers.CharField(source='sha256_hash', read_only=True)
@@ -200,18 +201,25 @@ class MaintenancePhotoAttachmentSerializer(serializers.ModelSerializer):
             'photo_requirement_id', 'question_id', 'requirement_name', 'requirement_description', 'is_mandatory_snapshot',
             'machine_id', 'machine_number',
             'checklist_item_id', 'checklist_item_code', 'checklist_description',
-            'uploaded_by_id', 'user_id', 'uploaded_by_name', 'frequency_code',
+            'uploaded_by_id', 'uploaded_by_user_id', 'uploaded_by_source', 'user_id', 'user_source', 'uploaded_by_name', 'frequency_code',
             'original_filename', 'photo_filename', 'content_type', 'mime_type',
             'file_size', 'sha256_hash', 'image_hash',
             'capture_source', 'is_bound', 'captured_at', 'latitude', 'longitude', 'accuracy_meters', 'view_url', 'created_at',
         ]
 
+    def get_user_id(self, obj):
+        if obj.uploaded_by_source == 'HERO' and obj.uploaded_by_id is not None:
+            return obj.uploaded_by_id
+        return obj.uploaded_by_user_id or (str(obj.uploaded_by_id) if obj.uploaded_by_id is not None else '')
+
     def get_uploaded_by_name(self, obj):
         if obj.submission and obj.submission.submitted_by_name:
             return obj.submission.submitted_by_name
-        from apps.hero_integration.models import HeroUser
-        user = HeroUser.objects.filter(id=obj.uploaded_by_id).first()
-        return user.get_display_name() if user else ''
+        if obj.uploaded_by_source == 'HERO' and obj.uploaded_by_id is not None:
+            from apps.hero_integration.models import HeroUser
+            user = HeroUser.objects.filter(id=obj.uploaded_by_id).first()
+            return user.get_display_name() if user else ''
+        return obj.uploaded_by_user_id or ''
 
     def get_machine_number(self, obj):
         if obj.submission and obj.submission.machine_number:
@@ -231,7 +239,8 @@ class MaintenanceVideoAttachmentSerializer(serializers.ModelSerializer):
     checklist_item_code = serializers.CharField(source='checklist_item.item_code', read_only=True)
     view_url = serializers.SerializerMethodField()
     checklist_response_id = serializers.IntegerField(source='response_id', read_only=True)
-    user_id = serializers.IntegerField(source='uploaded_by_id', read_only=True)
+    user_id = serializers.SerializerMethodField()
+    user_source = serializers.CharField(source='uploaded_by_source', read_only=True)
     video_filename = serializers.CharField(source='original_filename', read_only=True)
     mime_type = serializers.CharField(source='content_type', read_only=True)
     video_hash = serializers.CharField(source='sha256_hash', read_only=True)
@@ -243,11 +252,16 @@ class MaintenanceVideoAttachmentSerializer(serializers.ModelSerializer):
             'video_requirement_id', 'question_id', 'requirement_name', 'requirement_description', 'is_mandatory_snapshot',
             'machine_id',
             'checklist_item_id', 'checklist_item_code', 'checklist_description',
-            'uploaded_by_id', 'user_id', 'frequency_code',
+            'uploaded_by_id', 'uploaded_by_user_id', 'uploaded_by_source', 'user_id', 'user_source', 'frequency_code',
             'original_filename', 'video_filename', 'content_type', 'mime_type',
             'file_size', 'duration_seconds', 'sha256_hash', 'video_hash',
             'capture_source', 'is_bound', 'captured_at', 'latitude', 'longitude', 'accuracy_meters', 'view_url', 'created_at',
         ]
+
+    def get_user_id(self, obj):
+        if obj.uploaded_by_source == 'HERO' and obj.uploaded_by_id is not None:
+            return obj.uploaded_by_id
+        return obj.uploaded_by_user_id or (str(obj.uploaded_by_id) if obj.uploaded_by_id is not None else '')
 
     def get_view_url(self, obj):
         return f"/api/v1/machine-maintenance/videos/{obj.id}"
@@ -255,7 +269,8 @@ class MaintenanceVideoAttachmentSerializer(serializers.ModelSerializer):
 
 class MaintenanceLocationAttachmentSerializer(serializers.ModelSerializer):
     checklist_response_id = serializers.IntegerField(source='response_id', read_only=True)
-    user_id = serializers.IntegerField(source='captured_by_id', read_only=True)
+    user_id = serializers.SerializerMethodField()
+    user_source = serializers.CharField(source='captured_by_source', read_only=True)
 
     class Meta:
         model = MaintenanceLocationAttachment
@@ -263,12 +278,17 @@ class MaintenanceLocationAttachmentSerializer(serializers.ModelSerializer):
             'id', 'submission_id', 'response_id', 'checklist_response_id',
             'location_requirement_id', 'question_id', 'requirement_name', 'requirement_description',
             'capture_rule_snapshot', 'is_mandatory_snapshot',
-            'machine_id', 'checklist_item_id', 'captured_by_id', 'user_id', 'frequency_code',
+            'machine_id', 'checklist_item_id', 'captured_by_id', 'captured_by_user_id', 'captured_by_source', 'user_id', 'user_source', 'frequency_code',
             'latitude', 'longitude', 'accuracy_meters', 'captured_at',
             'geofence_required_snapshot', 'geofence_type_snapshot', 'geofence_reference_name_snapshot',
             'geofence_radius_meters_snapshot', 'geofence_is_valid', 'geofence_distance_meters',
             'geofence_validation_message', 'created_at',
         ]
+
+    def get_user_id(self, obj):
+        if obj.captured_by_source == 'HERO' and obj.captured_by_id is not None:
+            return obj.captured_by_id
+        return obj.captured_by_user_id or (str(obj.captured_by_id) if obj.captured_by_id is not None else '')
 
 
 class MaintenanceChecklistResponseSerializer(serializers.ModelSerializer):

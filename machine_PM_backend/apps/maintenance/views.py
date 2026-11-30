@@ -379,16 +379,16 @@ class SubmissionListCreateView(APIView):
         return paginator.get_paginated_response(serializer.data)
 
     def post(self, request):
+        from apps.maintenance.services.mobile_api_service import resolve_target_user
         payload = extract_submission_payload(request)
         raw_client_uid = payload.get('user_id') if payload.get('user_id') not in (None, '') else payload.get('operator_id')
-        if raw_client_uid not in (None, ''):
-            if str(raw_client_uid).strip() != str(getattr(request.user, 'id', '')).strip():
-                raise PermissionDenied("You cannot submit maintenance under another operator's identity.")
         raw_client_src = payload.get('user_source') or payload.get('source_system') or payload.get('source')
-        if raw_client_src not in (None, ''):
-            from apps.hero_integration.ilance_service import get_user_source, normalize_user_source
-            if normalize_user_source(raw_client_src) != get_user_source(request.user):
-                raise PermissionDenied("You cannot override authenticated user_source.")
+        target_user = resolve_target_user(
+            request,
+            raw_client_uid,
+            raw_user_source=raw_client_src,
+            allow_admin_delegation=False,
+        )
         for untrusted_key in (
             'submitted_by_id', 'submitted_by_user_id', 'submitted_by_source',
             'submitted_by_username', 'submitted_by_name', 'submitted_by_role',
@@ -397,7 +397,7 @@ class SubmissionListCreateView(APIView):
             payload.pop(untrusted_key, None)
         payload['_require_explicit_camera'] = True
         submission = create_maintenance_submission(
-            user=request.user,
+            user=target_user,
             payload=payload,
             files_map=request.FILES,
             request=request,

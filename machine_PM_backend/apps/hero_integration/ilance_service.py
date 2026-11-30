@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any
@@ -38,6 +39,29 @@ def get_user_source(user) -> str:
 
 def is_ilance_user(user) -> bool:
     return get_user_source(user) == 'ILANCE'
+
+
+_SAFE_USER_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$')
+
+
+def validate_user_id_value(raw_val) -> str:
+    """
+    Validates that a client-supplied user_id is either a positive integer ID (HERO)
+    or a valid non-empty identifier string such as a 24-character hex iLance ObjectId.
+    Rejects empty, whitespace, null literals, negative numbers, or malformed values.
+    """
+    if raw_val is None or isinstance(raw_val, bool):
+        raise ValidationError({"user_id": "user_id cannot be empty."})
+    val = str(raw_val).strip()
+    if not val or val.lower() in ('none', 'null', 'undefined', 'nan'):
+        raise ValidationError({"user_id": "user_id cannot be empty."})
+    if not _SAFE_USER_ID_RE.fullmatch(val):
+        raise ValidationError(
+            {"user_id": "Invalid user_id format. Expected an integer HERO ID or valid string iLance ID."}
+        )
+    if val.isdigit() and int(val) <= 0:
+        raise ValidationError({"user_id": "user_id must be a positive ID."})
+    return val
 
 
 def parse_optional_bigint(raw_val) -> int | None:

@@ -12,6 +12,7 @@ from apps.hero_integration.ilance_service import (
     extract_user_identity,
     get_user_source,
     normalize_user_source,
+    validate_user_id_value,
 )
 from apps.hero_integration.models import HeroAPIKey, HeroMachine, HeroUser
 from apps.hero_integration.permissions import (
@@ -59,12 +60,12 @@ def resolve_target_user(
 ):
     """
     Resolves and validates the target HERO or iLance user for Mobile APK endpoints.
+    Supports both integer HERO IDs (e.g., 1025) and string iLance IDs (e.g., 24-hex ObjectIds).
     - When authenticated via Bearer JWT: user identity & source (`HERO` or `ILANCE`) MUST come from
-      the authenticated token; never trust a conflicting client-supplied `user_id` or `user_source`.
-      (HERO PM Admins may check eligibility on behalf of a HERO operator only when `allow_admin_delegation=True`.)
-    - When authenticated via X-API-Key: if bound to a non-admin HERO user, identity is locked to that user.
-      Partner/service API keys accept explicitly supplied `user_id` + `user_source` (`HERO` or `ILANCE`,
-      defaulting to `HERO`) and validate the user directly in that source system.
+      the authenticated token; authenticated identity always takes precedence over client-supplied `user_id`.
+    - When authenticated via X-API-Key: accepts integer HERO IDs or string iLance IDs cleanly,
+      resolving from `user_source` (or inferring `ILANCE` for non-integer string IDs) without
+      forcing iLance IDs through `int(...)` or querying HERO's integer user table for iLance IDs.
     """
     is_api_key_auth = isinstance(getattr(request, 'auth', None), HeroAPIKey)
     header_source = request.META.get('HTTP_X_USER_SOURCE') if hasattr(request, 'META') else None
@@ -77,29 +78,35 @@ def resolve_target_user(
         auth_source = get_user_source(request.user)
         if supplied_source not in (None, ''):
             norm_supplied_src = normalize_user_source(supplied_source)
-            if norm_supplied_src != auth_source:
+            if norm_supplied_src != auth_source and not (allow_admin_delegation and is_pm_admin(request.user)):
                 raise PermissionDenied("Authenticated token source does not match supplied user_source.")
 
         if raw_user_id not in (None, ''):
-            client_uid_str = str(raw_user_id).strip()
+            client_uid_str = validate_user_id_value(raw_user_id)
             auth_uid_str = str(getattr(request.user, 'id', '')).strip()
-            if auth_source == 'HERO':
-                try:
-                    uid_int = int(client_uid_str)
-                except (TypeError, ValueError):
-                    raise ValidationError({"user_id": "user_id must be a valid integer ID."})
-                if uid_int != request.user.id:
-                    if not (allow_admin_delegation and is_pm_admin(request.user)):
-                        raise PermissionDenied("You are not authorized to perform or check maintenance using another operator's identity.")
-                    target_user = HeroUser.objects.select_related('vendor').filter(id=uid_int).first()
-                    if not target_user:
-                        raise NotFound(f"User with id '{raw_user_id}' not found in HERO User Master.")
-                    if not target_user.is_active:
-                        raise ValidationError({"user_id": f"User '{target_user.username}' is inactive."})
-                    return target_user
-            else:
-                if client_uid_str != auth_uid_str:
+            hero_ext_uid = str(getattr(request.user, 'external_user_id', '') or '').strip()
+            is_same_user = (client_uid_str == auth_uid_str) or (
+                auth_source == 'HERO' and bool(hero_ext_uid) and client_uid_str == hero_ext_uid
+            )
+
+            if not is_same_user:
+                if not (allow_admin_delegation and is_pm_admin(request.user)):
                     raise PermissionDenied("You are not authorized to perform or check maintenance using another operator's identity.")
+                delegated_source = (
+                    normalize_user_source(supplied_source)
+                    if supplied_source not in (None, '')
+                    else ('HERO' if client_uid_str.isdigit() else 'ILANCE')
+                )
+                if delegated_source == 'ILANCE':
+                    return ILanceService.fetch_ilance_user_by_id(client_uid_str)
+                if not client_uid_str.isdigit():
+                    raise ValidationError({"user_id": "HERO user_id must be a valid positive integer ID."})
+                target_user = HeroUser.objects.select_related('vendor').filter(id=int(client_uid_str)).first()
+                if not target_user:
+                    raise NotFound(f"User with id '{raw_user_id}' not found in HERO User Master.")
+                if not target_user.is_active:
+                    raise ValidationError({"user_id": f"User '{target_user.username}' is inactive."})
+                return target_user
 
         if auth_source == 'ILANCE':
             if not getattr(request.user, 'is_active', False):
@@ -111,35 +118,34 @@ def resolve_target_user(
             raise PermissionDenied("Authenticated operator account is missing or inactive.")
         return live_user
 
-    target_source = normalize_user_source(supplied_source, default='HERO')
     key_owner = getattr(request.auth, 'user', None)
     if key_owner is not None and not is_pm_admin(key_owner):
-        if target_source != 'HERO':
+        if supplied_source not in (None, '') and normalize_user_source(supplied_source) != 'HERO':
             raise PermissionDenied("Operator-bound API key cannot authenticate external portal users.")
         if raw_user_id not in (None, ''):
-            try:
-                uid_int = int(raw_user_id)
-            except (TypeError, ValueError):
-                raise ValidationError({"user_id": "user_id must be a valid integer ID."})
-            if uid_int != key_owner.id:
+            uid_str = validate_user_id_value(raw_user_id)
+            owner_ext_uid = str(getattr(key_owner, 'external_user_id', '') or '').strip()
+            is_owner_match = (uid_str == str(key_owner.id)) or (bool(owner_ext_uid) and uid_str == owner_ext_uid)
+            if not is_owner_match:
                 raise PermissionDenied("API key is bound to a specific operator and cannot select another operator identity.")
         live_owner = HeroUser.objects.select_related('vendor').filter(id=key_owner.id, is_active=True).first()
         if not live_owner:
             raise PermissionDenied("API key operator account is missing or inactive.")
         return live_owner
 
-    if raw_user_id in (None, ''):
-        raise ValidationError({"user_id": "user_id is required when authenticating with a service X-API-Key."})
+    uid_str = validate_user_id_value(raw_user_id)
+    if supplied_source not in (None, ''):
+        target_source = normalize_user_source(supplied_source)
+    else:
+        target_source = 'HERO' if uid_str.isdigit() else 'ILANCE'
 
     if target_source == 'ILANCE':
-        return ILanceService.fetch_ilance_user_by_id(str(raw_user_id).strip())
+        return ILanceService.fetch_ilance_user_by_id(uid_str)
 
-    try:
-        uid_int = int(raw_user_id)
-    except (TypeError, ValueError):
-        raise ValidationError({"user_id": "user_id must be a valid integer ID."})
+    if not uid_str.isdigit():
+        raise ValidationError({"user_id": "HERO user_id must be a valid positive integer ID."})
 
-    target_user = HeroUser.objects.select_related('vendor').filter(id=uid_int).first()
+    target_user = HeroUser.objects.select_related('vendor').filter(id=int(uid_str)).first()
     if not target_user:
         raise NotFound(f"User with id '{raw_user_id}' not found in HERO User Master.")
     if not target_user.is_active:
@@ -871,20 +877,17 @@ def get_mobile_maintenance_list(request, query_params: dict) -> dict:
         or query_params.get('source')
         or query_params.get('portal')
     )
-    operator_source = normalize_user_source(raw_list_source, default=get_user_source(request.user)) if (raw_list_source or operator_id) else None
+    operator_source = None
     operator_user = None
     if operator_id not in (None, ''):
-        op_str = str(operator_id).strip()
-        auth_src = get_user_source(request.user)
-        if not is_api_key_auth and (op_str != str(request.user.id) or (operator_source and operator_source != auth_src)) and not is_pm_admin(request.user):
-            raise PermissionDenied("You are not authorized to view another operator's assigned machines.")
-        key_owner = getattr(request.auth, 'user', None) if is_api_key_auth else None
-        if key_owner is not None and not is_pm_admin(key_owner) and (op_str != str(key_owner.id) or operator_source != 'HERO'):
-            raise PermissionDenied("API key cannot query another operator's assigned machines.")
-        if operator_source == 'ILANCE':
-            operator_user = ILanceService.fetch_ilance_user_by_id(op_str)
-        elif op_str.isdigit():
-            operator_user = HeroUser.objects.select_related('vendor').filter(id=int(op_str), is_active=True).first()
+        operator_user = resolve_target_user(
+            request,
+            operator_id,
+            raw_user_source=raw_list_source,
+            allow_admin_delegation=True,
+        )
+        operator_source = get_user_source(operator_user)
+        operator_id = str(getattr(operator_user, 'id', operator_id)).strip()
     elif not is_api_key_auth and not is_pm_admin(request.user):
         if get_user_source(request.user) == 'ILANCE':
             operator_user = request.user

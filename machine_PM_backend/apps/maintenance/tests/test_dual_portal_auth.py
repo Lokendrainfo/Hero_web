@@ -667,3 +667,171 @@ class TestDualPortalMachineMaintenanceAuth:
         assert res_il.status_code == 201, res_il.content
         assert res_il.json()['data']['user_source'] == 'ILANCE'
         assert res_il.json()['data']['submitted_by_role'] == 'NEW_REGION_COORDINATOR'
+
+    @override_settings(ILANCE_JWT_SECRET=TEST_ILANCE_SECRET)
+    def test_hero_integer_and_ilance_24hex_string_user_ids_and_validation(
+        self, seeded_masters, users, vendors, roles, machines, make_auth_client
+    ):
+        from apps.hero_integration.models import HeroMachine
+
+        v1, v2 = vendors
+        cat_item = self._daily_items()
+        now_ts = int(time.time())
+
+        # 1. Exact HERO integer user_id = 1025 accepted
+        hero_1025 = HeroUser.objects.create(
+            id=1025,
+            username='hero_user_1025',
+            first_name='Ramesh',
+            last_name='Hero1025',
+            external_user_id='6a95114cf475d920736bd827',
+            role='OPERATOR',
+            vendor=v1,
+            is_active=True,
+        )
+        HeroUserRole.objects.create(user=hero_1025, role=roles['OPERATOR'])
+        HeroVendorAssignment.objects.create(user=hero_1025, vendor=v1, is_active=True)
+
+        m_h = HeroMachine.objects.create(
+            vendor=v1,
+            serial_number='SN-1025',
+            machine_chassis_no='CH-1025',
+            code='M-1025',
+            name='Machine 1025',
+            is_commissioned=True,
+        )
+        m_il_24 = HeroMachine.objects.create(
+            vendor=v2,
+            serial_number='SN-24HEX',
+            machine_chassis_no='CH-24HEX',
+            code='M-24HEX',
+            name='Machine 24Hex',
+            is_commissioned=True,
+        )
+
+        # APK with X-API-Key sending integer user_id = "1025" (HERO)
+        key_obj = HeroAPIKey.objects.create(
+            user=users['admin'],
+            name='Dual ID Service Key',
+            key='hero_live_dual_id_service_key_1025',
+            prefix='hero_live_',
+            is_active=True,
+        )
+        apk = APIClient()
+        apk.credentials(HTTP_X_API_KEY=key_obj.key)
+
+        res_1025 = apk.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(
+                m_h.id,
+                cat_item,
+                extra={'user_id': '1025'},
+                seed_offset=31,
+            ),
+            format='multipart',
+        )
+        assert res_1025.status_code == 201, res_1025.content
+        assert res_1025.json()['data']['user_id'] == 1025
+        assert res_1025.json()['data']['user_source'] == 'HERO'
+
+        # 2. HERO Bearer JWT whose APK also passes its own external_user_id = "6a95114cf475d920736bd827" -> accepted (NOT 400 int error)
+        m_h2 = HeroMachine.objects.create(
+            vendor=v1,
+            serial_number='SN-1025-B',
+            machine_chassis_no='CH-1025-B',
+            code='M-1025B',
+            name='Machine 1025B',
+            is_commissioned=True,
+        )
+        hero_jwt = make_auth_client(hero_1025)
+        res_jwt_ext = hero_jwt.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(
+                m_h2.id,
+                cat_item,
+                extra={'user_id': '6a95114cf475d920736bd827'},
+                seed_offset=32,
+            ),
+            format='multipart',
+        )
+        assert res_jwt_ext.status_code == 201, res_jwt_ext.content
+        assert res_jwt_ext.json()['data']['user_id'] == 1025
+        assert res_jwt_ext.json()['data']['user_source'] == 'HERO'
+
+        # 3. APK with X-API-Key sending 24-hex iLance string ID "6a95114cf475d920736bd827" WITHOUT user_source
+        #    -> inferred ILANCE, resolved from iLance without querying HeroUser int table
+        ilance_rakesh = {
+            'id': '6a95114cf475d920736bd827',
+            'empId': 'VND-9116485564',
+            'name': 'Rakesh',
+            'phoneNumber': '9116485564',
+            'roleKey': 'VENDOR_OPERATOR',
+            'designation': 'Vendor Operator',
+            'vendor_external_ids': [v2.external_vendor_id],
+            'active': True,
+        }
+        with patch(
+            'apps.hero_integration.ilance_service.ILanceService._get_service_token',
+            return_value='svc_tok',
+        ), patch(
+            'apps.hero_integration.ilance_service.ILanceService._fetch_upstream_user',
+            return_value=(200, ilance_rakesh),
+        ):
+            chk_24 = apk.get(
+                f'/api/v1/machine-maintenance/check?machine_id={m_il_24.id}&user_id=6a95114cf475d920736bd827&frequency=DAILY'
+            )
+            assert chk_24.status_code == 200, chk_24.content
+            assert chk_24.json()['data']['eligible'] is True
+            assert chk_24.json()['data']['user']['id'] == '6a95114cf475d920736bd827'
+            assert chk_24.json()['data']['user']['user_source'] == 'ILANCE'
+
+            res_24 = apk.post(
+                '/api/v1/machine-maintenance/data',
+                _daily_payload_for_items(
+                    m_il_24.id,
+                    cat_item,
+                    extra={'user_id': '6a95114cf475d920736bd827'},
+                    seed_offset=33,
+                ),
+                format='multipart',
+            )
+        assert res_24.status_code == 201, res_24.content
+        d24 = res_24.json()['data']
+        assert d24['user_id'] == '6a95114cf475d920736bd827'
+        assert d24['user_source'] == 'ILANCE'
+        assert d24['authenticated_username'] == 'VND-9116485564'
+        assert d24['submitted_by_role'] == 'VENDOR_OPERATOR'
+
+        # Photo serializer must return string user_id for iLance attachment instead of null
+        photo_id_24 = d24['photos'][0]['photo_id']
+        ilance_bearer = _make_ilance_jwt(
+            {
+                'sub': '6a95114cf475d920736bd827',
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'OPERATOR',
+                'username': 'VND-9116485564',
+                'vendor_external_ids': [v2.external_vendor_id],
+                'active': True,
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            }
+        )
+        c_il24 = APIClient()
+        c_il24.credentials(HTTP_AUTHORIZATION=f'Bearer {ilance_bearer}')
+        pmeta = c_il24.get(f'/api/v1/machine-maintenance/photos/{photo_id_24}?metadata=true')
+        assert pmeta.status_code == 200
+        assert pmeta.json()['data']['user_id'] == '6a95114cf475d920736bd827'
+        assert pmeta.json()['data']['user_source'] == 'ILANCE'
+
+        # 4. Malformed / empty / negative IDs are rejected with 400
+        for bad_uid in ('', '   ', '-5', '0', 'null', 'bad user id!'):
+            bad_res = apk.get(
+                f'/api/v1/machine-maintenance/check?machine_id={m_h.id}&user_id={bad_uid}&frequency=DAILY'
+            )
+            assert bad_res.status_code == 400, f"Expected 400 for bad user_id={bad_uid!r}, got {bad_res.status_code}"
+
+        # Explicit user_source=HERO rejects non-integer iLance string (does not query HERO int table)
+        bad_hero_src = apk.get(
+            f'/api/v1/machine-maintenance/check?machine_id={m_h.id}&user_id=6a95114cf475d920736bd827&user_source=HERO&frequency=DAILY'
+        )
+        assert bad_hero_src.status_code == 400
