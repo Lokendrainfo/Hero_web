@@ -10,6 +10,7 @@ from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from apps.common.exceptions import PayloadTooLargeError, UnsupportedMediaTypeError
+from apps.hero_integration.ilance_service import extract_user_identity
 from apps.hero_integration.services import get_authorized_machine_or_403
 from apps.maintenance.models import MaintenancePhotoAttachment
 from .audit_service import record_audit_log
@@ -199,10 +200,16 @@ def validate_and_store_photo(
             }
         )
 
+    ident = extract_user_identity(user)
+    staged_owner_filter = {
+        'uploaded_by_source': ident['user_source'],
+        'uploaded_by_user_id': ident['user_id'],
+    }
+
     staged_other_qs = MaintenancePhotoAttachment.objects.filter(
         sha256_hash=sha256_hash,
         is_bound=False,
-        uploaded_by_id=user.id,
+        **staged_owner_filter,
     ).exclude(
         machine_id=machine.id,
         checklist_item=checklist_item,
@@ -222,7 +229,7 @@ def validate_and_store_photo(
     # Replace any previous unsaved staged capture for this exact user/machine/item/frequency/requirement
     MaintenancePhotoAttachment.objects.filter(
         is_bound=False,
-        uploaded_by_id=user.id,
+        **staged_owner_filter,
         machine_id=machine.id,
         checklist_item=checklist_item,
         frequency_code=frequency_code,
@@ -253,7 +260,9 @@ def validate_and_store_photo(
         photo_requirement=photo_requirement,
         requirement_name=resolved_req_name,
         requirement_description=resolved_req_desc,
-        uploaded_by_id=user.id,
+        uploaded_by_id=ident['int_id'],
+        uploaded_by_user_id=ident['user_id'],
+        uploaded_by_source=ident['user_source'],
         frequency_code=frequency_code,
         photo_data=processed_bytes,
         file=None,
@@ -308,11 +317,13 @@ def get_authorized_photo_or_403(
         if photo.submission_id != sub_id_int:
             raise NotFound("Photo attachment does not belong to the requested maintenance submission.")
 
-    # Verify machine vendor access using HERO authorization
+    # Verify machine vendor access using HERO/iLance authorization
+    ident = extract_user_identity(user)
     try:
         get_authorized_machine_or_403(user, photo.machine_id)
     except PermissionDenied:
-        if photo.uploaded_by_id != user.id:
+        photo_uid = photo.uploaded_by_user_id or (str(photo.uploaded_by_id) if photo.uploaded_by_id is not None else '')
+        if not (photo.uploaded_by_source == ident['user_source'] and photo_uid == ident['user_id']):
             raise PermissionDenied("You are not authorized to view this photograph.")
 
     return photo

@@ -1,0 +1,537 @@
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import jwt
+import pytest
+from django.test import override_settings
+from rest_framework.test import APIClient
+
+from apps.hero_integration.models import HeroAPIKey, HeroUser, HeroUserRole, HeroVendorAssignment
+from apps.maintenance.models import (
+    MaintenanceChecklistMaster,
+    MaintenanceSubmission,
+)
+from .conftest import make_test_image
+
+
+TEST_ILANCE_SECRET = 'ilance-test-hs384-secret-key-for-unit-tests-2026-secure-64-bytes-len'
+
+
+def _make_ilance_jwt(payload: dict, secret: str = TEST_ILANCE_SECRET, algorithm: str = 'HS384') -> str:
+    return jwt.encode(payload, secret, algorithm=algorithm)
+
+
+def _daily_payload_for_items(machine_id, items, extra=None, seed_offset=0):
+    responses = [
+        {'checklist_item_id': it.id, 'status': 'COMPLETED', 'remarks': 'All OK'}
+        for it in items
+    ]
+    data = {
+        'machine_id': str(machine_id),
+        'frequency': 'DAILY',
+        'hour_meter_reading': '310.5',
+        'capture_source': 'CAMERA',
+        'responses': json.dumps(responses),
+    }
+    for idx, it in enumerate(items):
+        r = (seed_offset * 37 + idx * 17) % 255
+        g = (seed_offset * 53 + idx * 29) % 255
+        b = (seed_offset * 71 + idx * 43) % 255
+        data[f'photo_{it.id}'] = make_test_image(color=(r, g, b), filename=f'p_{seed_offset}_{idx}.png')
+    if extra:
+        data.update(extra)
+    return data
+
+
+@pytest.mark.django_db(databases=['default', 'hero'])
+class TestDualPortalMachineMaintenanceAuth:
+    def _daily_items(self):
+        return list(
+            MaintenanceChecklistMaster.objects.filter(
+                is_active=True,
+                is_archived=False,
+                frequency_mappings__frequency__code='DAILY',
+                frequency_mappings__is_active=True,
+            )
+            .order_by('id')
+            .distinct()
+        )
+
+    def test_valid_hero_operator_and_operator_assignment_preserved(self, seeded_masters, users, machines, make_auth_client):
+        m1, m2 = machines
+        items = self._daily_items()
+        assert len(items) > 0
+
+        op_client = make_auth_client(users['operator'])
+        res = op_client.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(m1.id, items, seed_offset=1),
+            format='multipart',
+        )
+        assert res.status_code == 201, res.content
+        body = res.json()['data']
+        assert body['user_id'] == users['operator'].id
+        assert body['user_source'] == 'HERO'
+        assert body['authenticated_username'] == 'op_alpha'
+
+        sub = MaintenanceSubmission.objects.get(id=body['submission_id'])
+        assert sub.submitted_by_id == users['operator'].id
+        assert sub.submitted_by_user_id == str(users['operator'].id)
+        assert sub.submitted_by_source == 'HERO'
+        assert sub.submitted_by_username == 'op_alpha'
+        assert sub.submitted_at is not None
+
+        # HERO operator assignment validation remains enforced: op_alpha cannot submit for Vendor Beta machine m2
+        denied = op_client.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(m2.id, items, seed_offset=2),
+            format='multipart',
+        )
+        assert denied.status_code == 403
+
+    @override_settings(ILANCE_JWT_SECRET=TEST_ILANCE_SECRET)
+    def test_valid_ilance_user_submits_via_jwt_and_apikey_without_hero_account(
+        self, seeded_masters, vendors, machines
+    ):
+        m1, m2 = machines
+        v1, _ = vendors
+        items = self._daily_items()
+        ilance_uid = '69ef99865983e6e230cde227'
+        now_ts = int(time.time())
+
+        # Verify no duplicate HeroUser exists or is created
+        assert not HeroUser.objects.filter(external_user_id=ilance_uid).exists()
+        hero_user_count_before = HeroUser.objects.count()
+
+        ilance_token = _make_ilance_jwt(
+            {
+                'sub': ilance_uid,
+                'entId': '69fe4930b71e67f9e629760f',
+                'pv': 5,
+                'role': 'OPERATOR',
+                'designation': 'Vendor Operator',
+                'username': 'ilance_vijay',
+                'name': 'Vijay iLance',
+                'vendor_external_ids': [v1.external_vendor_id],
+                'active': True,
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            }
+        )
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f'Bearer {ilance_token}')
+
+        # Check eligibility works
+        chk = client.get(f'/api/v1/machine-maintenance/check?machine_id={m1.id}&frequency=DAILY')
+        assert chk.status_code == 200, chk.content
+        chk_data = chk.json()['data']
+        assert chk_data['eligible'] is True
+        assert chk_data['user']['id'] == ilance_uid
+        assert chk_data['user']['user_source'] == 'ILANCE'
+
+        # Submit maintenance data via iLance Bearer JWT (note: user_id omitted -> derived from JWT)
+        res = client.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(m1.id, items, seed_offset=3),
+            format='multipart',
+        )
+        assert res.status_code == 201, res.content
+        body = res.json()['data']
+        assert body['user_id'] == ilance_uid
+        assert body['user_source'] == 'ILANCE'
+        assert body['authenticated_username'] == 'ilance_vijay'
+        assert body['submitted_by_name'] == 'Vijay iLance'
+        assert HeroUser.objects.count() == hero_user_count_before
+
+        sub = MaintenanceSubmission.objects.get(id=body['submission_id'])
+        assert sub.submitted_by_id is None
+        assert sub.submitted_by_user_id == ilance_uid
+        assert sub.submitted_by_source == 'ILANCE'
+        assert sub.submitted_by_username == 'ilance_vijay'
+        assert sub.submission_metadata['authenticated_identity']['user_source'] == 'ILANCE'
+
+        # Also test X-API-Key authentication with explicit user_id + user_source='ILANCE'
+        admin_user = HeroUser.objects.create(
+            username='pm_service_admin',
+            role='ADMIN',
+            is_superuser=True,
+            is_active=True,
+        )
+        api_key = HeroAPIKey.objects.create(
+            user=admin_user,
+            name='Dual Portal Service Key',
+            key='hero_live_dual_portal_service_key_001',
+            prefix='hero_live_',
+            is_active=True,
+        )
+        api_client = APIClient()
+        api_client.credentials(HTTP_X_API_KEY=api_key.key)
+
+        mocked_ilance_profile = {
+            'id': '6b0d1e0956ace430d779b3d9',
+            'empId': 'IL-OP-002',
+            'name': 'Arjun iLance',
+            'designation': 'Vendor Operator',
+            'roleKey': 'OPERATOR',
+            'active': True,
+        }
+        with patch(
+            'apps.hero_integration.ilance_service.ILanceService._get_service_token',
+            return_value='svc_tok',
+        ), patch(
+            'apps.hero_integration.ilance_service.ILanceService._fetch_upstream_user',
+            return_value=(200, mocked_ilance_profile),
+        ):
+            res2 = api_client.post(
+                '/api/v1/machine-maintenance/data',
+                _daily_payload_for_items(
+                    m2.id,
+                    items,
+                    extra={'user_id': '6b0d1e0956ace430d779b3d9', 'user_source': 'ILANCE'},
+                    seed_offset=4,
+                ),
+                format='multipart',
+            )
+        assert res2.status_code == 201, res2.content
+        body2 = res2.json()['data']
+        assert body2['user_id'] == '6b0d1e0956ace430d779b3d9'
+        assert body2['user_source'] == 'ILANCE'
+        assert body2['authenticated_username'] == 'IL-OP-002'
+        assert HeroUser.objects.count() == hero_user_count_before + 1  # Only admin_user created above
+
+    @override_settings(ILANCE_JWT_SECRET=TEST_ILANCE_SECRET)
+    def test_unauthorized_ilance_user_and_spoofing_rejected(self, seeded_masters, vendors, machines):
+        m1, m2 = machines
+        v1, _ = vendors
+        items = self._daily_items()
+        now_ts = int(time.time())
+
+        # 1. VIEWER role in iLance has no submit permission -> 403
+        viewer_tok = _make_ilance_jwt(
+            {
+                'sub': '69ef00000000000000000001',
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'VIEWER',
+                'username': 'ilance_viewer',
+                'active': True,
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            }
+        )
+        c_viewer = APIClient()
+        c_viewer.credentials(HTTP_AUTHORIZATION=f'Bearer {viewer_tok}')
+        r1 = c_viewer.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(m1.id, items, seed_offset=5),
+            format='multipart',
+        )
+        assert r1.status_code == 403
+
+        # 2. Vendor-scoped iLance operator assigned to v1 trying to submit for v2 machine m2 -> 403
+        op_v1_tok = _make_ilance_jwt(
+            {
+                'sub': '69ef00000000000000000002',
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'OPERATOR',
+                'username': 'ilance_op_v1',
+                'vendor_external_ids': [v1.external_vendor_id],
+                'active': True,
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            }
+        )
+        c_op1 = APIClient()
+        c_op1.credentials(HTTP_AUTHORIZATION=f'Bearer {op_v1_tok}')
+        r2 = c_op1.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(m2.id, items, seed_offset=6),
+            format='multipart',
+        )
+        assert r2.status_code == 403
+
+        # 3. Spoofing another user_id or user_source in body with Bearer token -> 403
+        spoof_uid = c_op1.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(
+                m1.id,
+                items,
+                extra={'user_id': 'different_ilance_id'},
+                seed_offset=7,
+            ),
+            format='multipart',
+        )
+        assert spoof_uid.status_code == 403
+
+        spoof_src = c_op1.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(
+                m1.id,
+                items,
+                extra={'user_source': 'HERO'},
+                seed_offset=8,
+            ),
+            format='multipart',
+        )
+        assert spoof_src.status_code == 403
+
+        # 4. Inactive iLance user -> 401/403
+        inactive_tok = _make_ilance_jwt(
+            {
+                'sub': '69ef00000000000000000003',
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'OPERATOR',
+                'username': 'ilance_inactive',
+                'active': False,
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            }
+        )
+        c_inact = APIClient()
+        c_inact.credentials(HTTP_AUTHORIZATION=f'Bearer {inactive_tok}')
+        r3 = c_inact.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(m1.id, items, seed_offset=9),
+            format='multipart',
+        )
+        assert r3.status_code in (401, 403)
+
+    @override_settings(ILANCE_JWT_SECRET=TEST_ILANCE_SECRET)
+    def test_invalid_jwt_is_rejected(self, seeded_masters, machines):
+        m1, _ = machines
+        items = self._daily_items()
+        now_ts = int(time.time())
+
+        # Wrong secret
+        forged_ilance = _make_ilance_jwt(
+            {
+                'sub': '69ef00000000000000000099',
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'OPERATOR',
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            },
+            secret='wrong-secret-key-forged-token-123456-minimum-48-bytes-padded',
+        )
+        c1 = APIClient()
+        c1.credentials(HTTP_AUTHORIZATION=f'Bearer {forged_ilance}')
+        assert c1.post('/api/v1/machine-maintenance/data', _daily_payload_for_items(m1.id, items, seed_offset=10), format='multipart').status_code == 401
+
+        # Expired iLance token
+        expired_ilance = _make_ilance_jwt(
+            {
+                'sub': '69ef00000000000000000099',
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'OPERATOR',
+                'iat': now_ts - 7200,
+                'exp': now_ts - 3600,
+            }
+        )
+        c2 = APIClient()
+        c2.credentials(HTTP_AUTHORIZATION=f'Bearer {expired_ilance}')
+        assert c2.get(f'/api/v1/machine-maintenance/check?machine_id={m1.id}&frequency=DAILY').status_code == 401
+
+        # Malformed token
+        c3 = APIClient()
+        c3.credentials(HTTP_AUTHORIZATION='Bearer not.a.valid.jwt')
+        assert c3.get(f'/api/v1/machine-maintenance/check?machine_id={m1.id}&frequency=DAILY').status_code == 401
+
+        # Upstream 401 verification when no local ILANCE_JWT_SECRET is set
+        unsigned_like_token = _make_ilance_jwt(
+            {
+                'sub': '69ef99865983e6e230cde227',
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'OPERATOR',
+                'exp': now_ts + 3600,
+            },
+            secret='some-upstream-secret-key-at-least-48-bytes-long-for-hs384',
+        )
+        with override_settings(ILANCE_JWT_SECRET=''):
+            with patch('apps.hero_integration.ilance_service.requests.get', return_value=SimpleNamespace(status_code=401)):
+                c4 = APIClient()
+                c4.credentials(HTTP_AUTHORIZATION=f'Bearer {unsigned_like_token}')
+                assert c4.get(f'/api/v1/machine-maintenance/check?machine_id={m1.id}&frequency=DAILY').status_code == 401
+
+    @override_settings(ILANCE_JWT_SECRET=TEST_ILANCE_SECRET)
+    def test_user_id_collision_between_hero_and_ilance_stays_isolated(
+        self, seeded_masters, vendors, roles, machines, make_auth_client
+    ):
+        v1, v2 = vendors
+        m1, m2 = machines
+        items = self._daily_items()
+        colliding_id = 777
+
+        # HERO user with PK = 777 (assigned to Vendor A / m1)
+        hero_u = HeroUser.objects.create(
+            id=colliding_id,
+            username='hero_op_777',
+            first_name='Hero',
+            last_name='Colliding',
+            role='OPERATOR',
+            vendor=v1,
+            is_active=True,
+        )
+        HeroUserRole.objects.create(user=hero_u, role=roles['OPERATOR'])
+        HeroVendorAssignment.objects.create(user=hero_u, vendor=v1, is_active=True)
+
+        # iLance user ALSO has ID = 777 (assigned to Vendor B / m2, different username)
+        now_ts = int(time.time())
+        ilance_tok = _make_ilance_jwt(
+            {
+                'sub': str(colliding_id),
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'OPERATOR',
+                'username': 'ilance_op_777',
+                'name': 'iLance Colliding',
+                'vendor_external_ids': [v2.external_vendor_id],
+                'active': True,
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            }
+        )
+
+        ilance_client = APIClient()
+        ilance_client.credentials(HTTP_AUTHORIZATION=f'Bearer {ilance_tok}')
+        hero_client = make_auth_client(hero_u)
+
+        # iLance 777 submits for m2 (Vendor B) -> must record iLance identity, NOT HeroUser 777
+        r_ilance = ilance_client.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(m2.id, items, seed_offset=11),
+            format='multipart',
+        )
+        assert r_ilance.status_code == 201, r_ilance.content
+        d_ilance = r_ilance.json()['data']
+        assert str(d_ilance['user_id']) == str(colliding_id)
+        assert d_ilance['user_source'] == 'ILANCE'
+        assert d_ilance['authenticated_username'] == 'ilance_op_777'
+        assert d_ilance['submitted_by_name'] == 'iLance Colliding'
+
+        # HERO 777 submits for m1 (Vendor A) -> must record HERO identity
+        r_hero = hero_client.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(m1.id, items, seed_offset=12),
+            format='multipart',
+        )
+        assert r_hero.status_code == 201, r_hero.content
+        d_hero = r_hero.json()['data']
+        assert d_hero['user_id'] == colliding_id
+        assert d_hero['user_source'] == 'HERO'
+        assert d_hero['authenticated_username'] == 'hero_op_777'
+
+        # iLance 777 cannot access Vendor A's photo uploaded by HERO 777 even though integer ID matches (777 == 777)
+        hero_photo_id = d_hero['photos'][0]['photo_id']
+        assert ilance_client.get(f'/api/v1/machine-maintenance/photos/{hero_photo_id}').status_code == 403
+
+    def test_existing_hero_apk_submission_backward_compatible(self, seeded_masters, users, machines):
+        m1, _ = machines
+        items = self._daily_items()
+        key_obj = HeroAPIKey.objects.create(
+            user=users['admin'],
+            name='Legacy APK Key',
+            key='hero_live_legacy_apk_compat_key_999',
+            prefix='hero_live_',
+            is_active=True,
+        )
+        apk = APIClient()
+        apk.credentials(HTTP_X_API_KEY=key_obj.key)
+
+        # Omit user_source completely just like existing HERO APKs do -> defaults cleanly to HERO
+        res = apk.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(
+                m1.id,
+                items,
+                extra={'user_id': str(users['operator'].id)},
+                seed_offset=13,
+            ),
+            format='multipart',
+        )
+        assert res.status_code == 201, res.content
+        body = res.json()['data']
+        assert body['user_id'] == users['operator'].id
+        assert body['user_source'] == 'HERO'
+        assert body['authenticated_username'] == users['operator'].username
+
+    @override_settings(ILANCE_JWT_SECRET=TEST_ILANCE_SECRET)
+    def test_daily_and_weekly_submit_without_role_mappings_and_resolve_account_role(
+        self, seeded_masters, users, vendors, machines, make_auth_client
+    ):
+        from apps.maintenance.models import (
+            ChecklistFrequencyMapping,
+            MaintenanceCategoryMaster,
+            MaintenanceFrequencyMaster,
+            RoleFrequencyMapping,
+        )
+
+        m1, m2 = machines
+        v1, v2 = vendors
+        # Remove ALL manual RoleFrequencyMapping rows completely
+        RoleFrequencyMapping.objects.all().delete()
+
+        # Ensure WEEKLY frequency and an active WEEKLY checklist activity exist cleanly without any RoleFrequencyMapping
+        weekly_freq, _ = MaintenanceFrequencyMaster.objects.update_or_create(
+            code='WEEKLY',
+            defaults={'name': 'Weekly', 'interval_days': 7, 'sort_order': 2, 'is_active': True},
+        )
+        cat = MaintenanceCategoryMaster.objects.filter(is_active=True, is_checkable=True).first()
+        weekly_item = MaintenanceChecklistMaster.objects.create(
+            item_code='PM-WK-TEST-01',
+            category=cat,
+            description='Weekly Swing Frame Check',
+            requires_photo=True,
+            is_active=True,
+        )
+        ChecklistFrequencyMapping.objects.create(checklist_item=weekly_item, frequency=weekly_freq, is_active=True)
+
+        # 1. Field Engineer submits DAILY even with 0 RoleFrequencyMapping rows & spoofed role in payload -> resolves FE from account
+        daily_items = self._daily_items()
+        fe_client = make_auth_client(users['fe'])
+        daily_payload = _daily_payload_for_items(
+            m1.id,
+            daily_items,
+            extra={'submitted_by_role': 'ADMIN', 'role': 'ADMIN'},
+            seed_offset=20,
+        )
+        r_daily = fe_client.post('/api/v1/machine-maintenance/data', daily_payload, format='multipart')
+        assert r_daily.status_code == 201, r_daily.content
+        assert r_daily.json()['data']['submitted_by_role'] == 'FIELD_ENGINEER'
+        assert r_daily.json()['data']['user_source'] == 'HERO'
+
+        # 2. iLance Field Engineer submits WEEKLY with 0 RoleFrequencyMapping rows -> resolves FE + ILANCE
+        now_ts = int(time.time())
+        ilance_tok = _make_ilance_jwt(
+            {
+                'sub': '69ef99999999999999990011',
+                'entId': '69fe4930b71e67f9e629760f',
+                'role': 'FIELD_ENGINEER',
+                'username': 'ilance_fe_weekly',
+                'name': 'Weekly iLance FE',
+                'vendor_external_ids': [v2.external_vendor_id],
+                'active': True,
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            }
+        )
+        ilance_client = APIClient()
+        ilance_client.credentials(HTTP_AUTHORIZATION=f'Bearer {ilance_tok}')
+        weekly_res = ilance_client.post(
+            '/api/v1/machine-maintenance/data',
+            {
+                'machine_id': str(m2.id),
+                'frequency': 'WEEKLY',
+                'hour_meter_reading': '420.0',
+                'capture_source': 'CAMERA',
+                'responses': json.dumps([
+                    {'checklist_item_id': weekly_item.id, 'status': 'COMPLETED', 'remarks': 'Weekly OK'}
+                ]),
+                f'photo_{weekly_item.id}': make_test_image(color=(150, 75, 25), filename='weekly_fe.png'),
+            },
+            format='multipart',
+        )
+        assert weekly_res.status_code == 201, weekly_res.content
+        w_data = weekly_res.json()['data']
+        assert w_data['submitted_by_role'] == 'FIELD_ENGINEER'
+        assert w_data['user_source'] == 'ILANCE'
+        assert w_data['authenticated_username'] == 'ilance_fe_weekly'

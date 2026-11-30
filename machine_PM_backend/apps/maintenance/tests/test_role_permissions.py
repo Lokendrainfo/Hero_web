@@ -1,5 +1,8 @@
 import pytest
 
+from apps.hero_integration.models import HeroUser
+from apps.maintenance.models import RoleFrequencyMapping
+
 
 @pytest.mark.django_db(databases=['default', 'hero'])
 class TestRoleBasedAccess:
@@ -9,81 +12,47 @@ class TestRoleBasedAccess:
         res = client.get('/api/v1/pm/frequencies/')
         assert res.status_code in (401, 403)
 
-    def test_operator_frequency_permissions(self, seeded_masters, users, make_auth_client):
-        client = make_auth_client(users['operator'])
-        freq_res = client.get('/api/v1/pm/frequencies/')
-        assert freq_res.status_code == 200
-        allowed = freq_res.json()['data']['role_info']['allowed_frequencies']
-        assert allowed == ['DAILY', '50_HOURS']
+    def test_operational_roles_access_all_configured_frequencies_without_role_mappings(
+        self, seeded_masters, users, make_auth_client
+    ):
+        # Delete all manual RoleFrequencyMapping records to prove submissions/checklists no longer depend on them
+        RoleFrequencyMapping.objects.all().delete()
 
-        # Allowed
-        assert client.get('/api/v1/pm/checklist/?frequency=DAILY').status_code == 200
-        assert client.get('/api/v1/pm/checklist/?frequency=50_HOURS').status_code == 200
+        for role_key in ('operator', 'fe', 'am', 'admin'):
+            client = make_auth_client(users[role_key])
+            freq_res = client.get('/api/v1/pm/frequencies/')
+            assert freq_res.status_code == 200
+            data = freq_res.json()['data']
+            allowed = data['role_info']['allowed_frequencies']
+            assert set(['DAILY', '50_HOURS', '100_HOURS', '250_HOURS', '500_HOURS', '1000_HOURS']).issubset(set(allowed))
+            # My Maintenance Checklist frequencies must not return manual role assignment lists
+            for freq_entry in data['frequencies']:
+                assert freq_entry.get('assigned_roles', []) == []
 
-        # Forbidden for Operator (FE & Area Manager checklists)
-        for forbidden in ('100_HOURS', '250_HOURS', '500_HOURS', '1000_HOURS'):
-            res = client.get(f'/api/v1/pm/checklist/?frequency={forbidden}')
-            assert res.status_code == 403, f"Operator unexpectedly accessed {forbidden}"
+            for fcode in ('DAILY', '100_HOURS', '500_HOURS'):
+                assert client.get(f'/api/v1/pm/checklist/?frequency={fcode}').status_code == 200
 
-        # Forbidden Admin Config
-        assert client.get('/api/v1/pm/admin/checklist-items/').status_code == 403
+        # Non-admin accounts still cannot access Admin Configuration endpoints
+        for non_admin in ('operator', 'fe', 'am'):
+            assert make_auth_client(users[non_admin]).get('/api/v1/pm/admin/checklist-items/').status_code == 403
+        assert make_auth_client(users['admin']).get('/api/v1/pm/admin/checklist-items/').status_code == 200
 
-    def test_field_engineer_frequency_permissions(self, seeded_masters, users, make_auth_client):
-        client = make_auth_client(users['fe'])
-        freq_res = client.get('/api/v1/pm/frequencies/')
-        assert freq_res.status_code == 200
-        allowed = freq_res.json()['data']['role_info']['allowed_frequencies']
-        assert allowed == ['100_HOURS', '250_HOURS']
-
-        # Allowed
-        assert client.get('/api/v1/pm/checklist/?frequency=100_HOURS').status_code == 200
-        assert client.get('/api/v1/pm/checklist/?frequency=250_HOURS').status_code == 200
-
-        # Forbidden for FE (Operator & Area Manager checklists)
-        for forbidden in ('DAILY', '50_HOURS', '500_HOURS', '1000_HOURS'):
-            res = client.get(f'/api/v1/pm/checklist/?frequency={forbidden}')
-            assert res.status_code == 403, f"FE unexpectedly accessed {forbidden}"
-
-        assert client.get('/api/v1/pm/admin/checklist-items/').status_code == 403
-
-    def test_area_manager_frequency_permissions(self, seeded_masters, users, make_auth_client):
-        client = make_auth_client(users['am'])
-        freq_res = client.get('/api/v1/pm/frequencies/')
-        assert freq_res.status_code == 200
-        allowed = freq_res.json()['data']['role_info']['allowed_frequencies']
-        assert allowed == ['500_HOURS', '1000_HOURS']
-
-        # Allowed
-        assert client.get('/api/v1/pm/checklist/?frequency=500_HOURS').status_code == 200
-        assert client.get('/api/v1/pm/checklist/?frequency=1000_HOURS').status_code == 200
-
-        # Forbidden for AM (Operator & FE checklists)
-        for forbidden in ('DAILY', '50_HOURS', '100_HOURS', '250_HOURS'):
-            res = client.get(f'/api/v1/pm/checklist/?frequency={forbidden}')
-            assert res.status_code == 403
-
-        assert client.get('/api/v1/pm/admin/checklist-items/').status_code == 403
-
-    def test_admin_has_access_to_all_frequencies_and_config(self, seeded_masters, users, make_auth_client):
-        client = make_auth_client(users['admin'])
-        freq_res = client.get('/api/v1/pm/frequencies/')
-        assert freq_res.status_code == 200
-        allowed = freq_res.json()['data']['role_info']['allowed_frequencies']
-        assert allowed == ['DAILY', '50_HOURS', '100_HOURS', '250_HOURS', '500_HOURS', '1000_HOURS']
-
-        for fcode in allowed:
-            assert client.get(f'/api/v1/pm/checklist/?frequency={fcode}').status_code == 200
-
-        assert client.get('/api/v1/pm/admin/checklist-items/').status_code == 200
-
-    def test_operator_cannot_submit_fe_or_am_form(self, seeded_masters, users, machines, make_auth_client):
+    def test_readonly_viewer_cannot_submit_and_admin_retains_config_access(
+        self, seeded_masters, users, machines, make_auth_client
+    ):
         m1, _ = machines
-        op_client = make_auth_client(users['operator'])
-        res = op_client.post(
+        viewer = HeroUser.objects.create(username='pm_readonly_viewer', role='VIEWER', is_active=True)
+        viewer_client = make_auth_client(viewer)
+
+        freq_res = viewer_client.get('/api/v1/pm/frequencies/')
+        assert freq_res.status_code == 200
+        assert freq_res.json()['data']['role_info']['submittable_frequencies'] == []
+
+        res = viewer_client.post(
             '/api/v1/pm/submissions/',
             {
                 'machine_id': m1.id,
-                'frequency': '100_HOURS',
+                'frequency': 'DAILY',
                 'hour_meter_reading': 250,
                 'responses': [],
             },

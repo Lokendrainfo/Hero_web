@@ -8,6 +8,7 @@ from django.utils.dateparse import parse_date, parse_datetime
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from apps.common.exceptions import ConflictError, UnprocessableEntityError
+from apps.hero_integration.ilance_service import extract_user_identity, get_user_source
 from apps.hero_integration.permissions import get_primary_pm_role, user_can_access_frequency
 from apps.hero_integration.services import (
     extract_assigned_operator,
@@ -333,10 +334,20 @@ def create_maintenance_submission(user, payload: dict, files_map=None, request=N
         raise ValidationError({"machine_id": "Machine selection is required."})
     machine = get_authorized_machine_or_403(user, machine_id)
 
-    # Application-level referential validation against HERO User Master (`hero` DB)
-    from apps.hero_integration.models import HeroUser
-    if not HeroUser.objects.filter(id=user.id, is_active=True).exists():
-        raise PermissionDenied("Authenticated user is missing or inactive in HERO User Master.")
+    ident = extract_user_identity(user)
+    if ident['user_source'] == 'HERO':
+        from apps.hero_integration.models import HeroUser
+        if not HeroUser.objects.filter(id=ident['int_id'], is_active=True).exists():
+            raise PermissionDenied("Authenticated user is missing or inactive in HERO User Master.")
+    elif not getattr(user, 'is_active', False):
+        raise PermissionDenied("Authenticated iLance user account is inactive.")
+
+    explicit_activities = getattr(user, 'explicit_activities', None)
+    if explicit_activities is not None:
+        allowed_act_set = {str(a).strip() for a in explicit_activities}
+        for sub_cid in _extract_submitted_item_ids(payload.get('responses')):
+            if str(sub_cid) not in allowed_act_set:
+                raise PermissionDenied(f"You are not authorized to submit maintenance activity {sub_cid}.")
 
     hour_meter = _parse_hour_meter(payload.get('hour_meter_reading'))
     client_request_id = (str(payload.get('client_request_id') or '').strip() or None)
@@ -547,7 +558,8 @@ def create_maintenance_submission(user, payload: dict, files_map=None, request=N
             raise ValidationError({"photos": f"Photo #{pid} for '{ci_obj.description}' was not found."})
         if photo_obj.is_bound or photo_obj.response_id is not None:
             raise ValidationError({"photos": f"Photo #{pid} is already bound to another maintenance activity."})
-        if photo_obj.uploaded_by_id != user.id:
+        photo_uid = photo_obj.uploaded_by_user_id or (str(photo_obj.uploaded_by_id) if photo_obj.uploaded_by_id is not None else '')
+        if not (photo_obj.uploaded_by_source == ident['user_source'] and photo_uid == ident['user_id']):
             raise PermissionDenied(f"Photo #{pid} does not belong to the current user.")
         if photo_obj.machine_id != machine.id:
             raise ValidationError({"photos": f"Photo #{pid} was captured for a different machine."})
@@ -1369,6 +1381,16 @@ def create_maintenance_submission(user, payload: dict, files_map=None, request=N
         for entry in validated_entries
     ]
 
+    submitted_ts = timezone.now()
+    submission_metadata['authenticated_identity'] = {
+        'user_id': ident['user_id'],
+        'user_source': ident['user_source'],
+        'authenticated_username': ident['username'],
+        'display_name': ident['display_name'],
+        'role': get_primary_pm_role(user),
+        'submitted_at': submitted_ts.isoformat(),
+    }
+
     try:
         with transaction.atomic():
             submission = MaintenanceSubmission.objects.create(
@@ -1384,8 +1406,11 @@ def create_maintenance_submission(user, payload: dict, files_map=None, request=N
                 machine_assignment_snapshot=assignment_snapshot,
                 frequency=freq,
                 hour_meter_reading=hour_meter,
-                submitted_by_id=user.id,
-                submitted_by_name=user.get_display_name(),
+                submitted_by_id=ident['int_id'],
+                submitted_by_user_id=ident['user_id'],
+                submitted_by_source=ident['user_source'],
+                submitted_by_username=ident['username'][:150],
+                submitted_by_name=ident['display_name'][:255],
                 submitted_by_role=get_primary_pm_role(user),
                 status=overall_status,
                 approval_status=MaintenanceSubmission.APPROVAL_PENDING,
@@ -1398,7 +1423,7 @@ def create_maintenance_submission(user, payload: dict, files_map=None, request=N
                 completion_deadline_date=sched_context.get("completion_deadline_date") or sched_context.get("scheduled_due_date"),
                 schedule_snapshot=sched_snap,
                 submission_metadata=submission_metadata,
-                submitted_at=timezone.now(),
+                submitted_at=submitted_ts,
                 client_request_id=client_request_id,
                 is_locked=True,
             )
@@ -1437,7 +1462,9 @@ def create_maintenance_submission(user, payload: dict, files_map=None, request=N
             photo_requirements_snapshot=entry["photo_snapshots"],
             video_requirements_snapshot=entry["video_snapshots"],
             location_requirements_snapshot=entry["location_snapshots"],
-            responded_by_id=user.id,
+            responded_by_id=ident['int_id'],
+            responded_by_user_id=ident['user_id'],
+            responded_by_source=ident['user_source'],
             responded_at=entry["responded_at"],
         )
         for qs in entry["question_snapshots"]:
@@ -1496,7 +1523,9 @@ def create_maintenance_submission(user, payload: dict, files_map=None, request=N
                 is_mandatory_snapshot=loc_data["is_mandatory_snapshot"],
                 machine_id=machine.id,
                 checklist_item=ci,
-                captured_by_id=user.id,
+                captured_by_id=ident['int_id'],
+                captured_by_user_id=ident['user_id'],
+                captured_by_source=ident['user_source'],
                 frequency_code=freq.code,
                 latitude=loc_data["latitude"],
                 longitude=loc_data["longitude"],

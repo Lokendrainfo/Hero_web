@@ -112,18 +112,6 @@ def ensure_calendar_frequencies_and_roles(freq_codes: list[str] | None = None) -
             freq_obj.save(update_fields=["is_active", "updated_at"])
         freq_map[code] = freq_obj
 
-        for role_code, role_name in PM_ROLES:
-            RoleFrequencyMapping.objects.get_or_create(
-                role_code=role_code,
-                frequency=freq_obj,
-                defaults={
-                    "role_name": role_name,
-                    "can_view": True,
-                    "can_submit": True,
-                    "is_active": True,
-                },
-            )
-
     return freq_map
 
 

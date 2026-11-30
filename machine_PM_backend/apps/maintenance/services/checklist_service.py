@@ -287,12 +287,6 @@ def get_frequencies_for_user(user, machine_id=None) -> dict:
         is_active=True,
         id__in=configured_freq_ids,
     ).order_by('sort_order', 'id')
-    role_maps = RoleFrequencyMapping.objects.filter(is_active=True).select_related('frequency')
-    roles_by_freq = {}
-    for rm in role_maps:
-        roles_by_freq.setdefault(rm.frequency_id, []).append(
-            {"role_code": rm.role_code, "role_name": rm.role_name}
-        )
 
     scheds_by_freq = {}
     for s in ChecklistFrequencySchedule.objects.filter(
@@ -347,7 +341,7 @@ def get_frequencies_for_user(user, machine_id=None) -> dict:
                 "description": freq.description,
                 "sort_order": freq.sort_order,
                 "checklist_item_count": item_count,
-                "assigned_roles": roles_by_freq.get(freq.id, []),
+                "assigned_roles": [],
                 "can_view": freq.code in allowed_set,
                 "can_submit": freq.code in submit_set,
                 "schedule_summaries": (

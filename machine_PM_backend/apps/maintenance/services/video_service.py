@@ -9,6 +9,7 @@ from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from apps.common.exceptions import PayloadTooLargeError, UnsupportedMediaTypeError
+from apps.hero_integration.ilance_service import extract_user_identity
 from apps.hero_integration.services import get_authorized_machine_or_403
 from apps.maintenance.models import MaintenanceVideoAttachment
 from .audit_service import record_audit_log
@@ -156,13 +157,16 @@ def validate_and_store_video(
         else:
             parsed_captured_at = captured_at
 
+    ident = extract_user_identity(user)
     video = MaintenanceVideoAttachment.objects.create(
         machine_id=machine.id,
         checklist_item=checklist_item,
         video_requirement=video_requirement,
         requirement_name=(requirement_name or (video_requirement.video_name if video_requirement else ''))[:120],
         requirement_description=(requirement_description or (video_requirement.video_description if video_requirement else '')),
-        uploaded_by_id=user.id,
+        uploaded_by_id=ident['int_id'],
+        uploaded_by_user_id=ident['user_id'],
+        uploaded_by_source=ident['user_source'],
         frequency_code=frequency_code,
         video_data=raw_bytes,
         original_filename=safe_name,
@@ -216,10 +220,12 @@ def get_authorized_video_or_403(
         if video.submission_id != sub_id_int:
             raise NotFound("Video attachment does not belong to the requested maintenance submission.")
 
+    ident = extract_user_identity(user)
     try:
         get_authorized_machine_or_403(user, video.machine_id)
     except PermissionDenied:
-        if video.uploaded_by_id != user.id:
+        vid_uid = video.uploaded_by_user_id or (str(video.uploaded_by_id) if video.uploaded_by_id is not None else '')
+        if not (video.uploaded_by_source == ident['user_source'] and vid_uid == ident['user_id']):
             raise PermissionDenied("You are not authorized to view this video.")
 
     return video

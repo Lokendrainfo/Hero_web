@@ -7,6 +7,12 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
+from apps.hero_integration.ilance_service import (
+    ILanceService,
+    extract_user_identity,
+    get_user_source,
+    normalize_user_source,
+)
 from apps.hero_integration.models import HeroAPIKey, HeroMachine, HeroUser
 from apps.hero_integration.permissions import (
     get_primary_pm_role,
@@ -45,40 +51,71 @@ from .schedule_service import evaluate_scheduled_cycle, serialize_schedule
 from .submission_service import create_maintenance_submission
 
 
-def resolve_target_user(request, raw_user_id) -> HeroUser:
+def resolve_target_user(
+    request,
+    raw_user_id,
+    raw_user_source=None,
+    allow_admin_delegation: bool = True,
+):
     """
-    Resolves and validates target HERO user for Mobile APK endpoints.
-    - When authenticated via user JWT, operator identity MUST come from the authenticated token;
-      any mismatched client-supplied user_id/operator_id is rejected (non-admins cannot act for another user).
-    - When authenticated via X-API-Key: if the key is bound to a non-admin user, identity is locked to that user;
-      service/admin keys require explicit active user_id.
+    Resolves and validates the target HERO or iLance user for Mobile APK endpoints.
+    - When authenticated via Bearer JWT: user identity & source (`HERO` or `ILANCE`) MUST come from
+      the authenticated token; never trust a conflicting client-supplied `user_id` or `user_source`.
+      (HERO PM Admins may check eligibility on behalf of a HERO operator only when `allow_admin_delegation=True`.)
+    - When authenticated via X-API-Key: if bound to a non-admin HERO user, identity is locked to that user.
+      Partner/service API keys accept explicitly supplied `user_id` + `user_source` (`HERO` or `ILANCE`,
+      defaulting to `HERO`) and validate the user directly in that source system.
     """
     is_api_key_auth = isinstance(getattr(request, 'auth', None), HeroAPIKey)
+    header_source = request.META.get('HTTP_X_USER_SOURCE') if hasattr(request, 'META') else None
+    supplied_source = raw_user_source if raw_user_source not in (None, '') else header_source
 
     if not is_api_key_auth:
         if not request.user or not getattr(request.user, 'is_authenticated', False):
             raise PermissionDenied("Authentication credentials were not provided.")
+
+        auth_source = get_user_source(request.user)
+        if supplied_source not in (None, ''):
+            norm_supplied_src = normalize_user_source(supplied_source)
+            if norm_supplied_src != auth_source:
+                raise PermissionDenied("Authenticated token source does not match supplied user_source.")
+
         if raw_user_id not in (None, ''):
-            try:
-                uid_int = int(raw_user_id)
-            except (TypeError, ValueError):
-                raise ValidationError({"user_id": "user_id must be a valid integer ID."})
-            if uid_int != request.user.id and not is_pm_admin(request.user):
-                raise PermissionDenied("You are not authorized to perform or check maintenance using another operator's identity.")
-            if is_pm_admin(request.user) and uid_int != request.user.id:
-                target_user = HeroUser.objects.select_related('vendor').filter(id=uid_int).first()
-                if not target_user:
-                    raise NotFound(f"User with id '{raw_user_id}' not found in HERO User Master.")
-                if not target_user.is_active:
-                    raise ValidationError({"user_id": f"User '{target_user.username}' is inactive."})
-                return target_user
+            client_uid_str = str(raw_user_id).strip()
+            auth_uid_str = str(getattr(request.user, 'id', '')).strip()
+            if auth_source == 'HERO':
+                try:
+                    uid_int = int(client_uid_str)
+                except (TypeError, ValueError):
+                    raise ValidationError({"user_id": "user_id must be a valid integer ID."})
+                if uid_int != request.user.id:
+                    if not (allow_admin_delegation and is_pm_admin(request.user)):
+                        raise PermissionDenied("You are not authorized to perform or check maintenance using another operator's identity.")
+                    target_user = HeroUser.objects.select_related('vendor').filter(id=uid_int).first()
+                    if not target_user:
+                        raise NotFound(f"User with id '{raw_user_id}' not found in HERO User Master.")
+                    if not target_user.is_active:
+                        raise ValidationError({"user_id": f"User '{target_user.username}' is inactive."})
+                    return target_user
+            else:
+                if client_uid_str != auth_uid_str:
+                    raise PermissionDenied("You are not authorized to perform or check maintenance using another operator's identity.")
+
+        if auth_source == 'ILANCE':
+            if not getattr(request.user, 'is_active', False):
+                raise PermissionDenied("Authenticated iLance user account is inactive.")
+            return request.user
+
         live_user = HeroUser.objects.select_related('vendor').filter(id=request.user.id, is_active=True).first()
         if not live_user:
             raise PermissionDenied("Authenticated operator account is missing or inactive.")
         return live_user
 
+    target_source = normalize_user_source(supplied_source, default='HERO')
     key_owner = getattr(request.auth, 'user', None)
     if key_owner is not None and not is_pm_admin(key_owner):
+        if target_source != 'HERO':
+            raise PermissionDenied("Operator-bound API key cannot authenticate external portal users.")
         if raw_user_id not in (None, ''):
             try:
                 uid_int = int(raw_user_id)
@@ -93,6 +130,9 @@ def resolve_target_user(request, raw_user_id) -> HeroUser:
 
     if raw_user_id in (None, ''):
         raise ValidationError({"user_id": "user_id is required when authenticating with a service X-API-Key."})
+
+    if target_source == 'ILANCE':
+        return ILanceService.fetch_ilance_user_by_id(str(raw_user_id).strip())
 
     try:
         uid_int = int(raw_user_id)
@@ -240,9 +280,18 @@ def check_machine_maintenance_eligibility(request, query_params: dict) -> dict:
     if not freq_code:
         raise ValidationError({"frequency": "Query parameter 'frequency' is required (e.g., DAILY, WEEKLY, MONTHLY)."})
 
+    raw_uid = query_params.get('user_id') if query_params.get('user_id') not in (None, '') else query_params.get('operator_id')
+    raw_src = (
+        query_params.get('user_source')
+        or query_params.get('source_system')
+        or query_params.get('source')
+        or query_params.get('portal')
+    )
     target_user = resolve_target_user(
         request,
-        query_params.get('user_id') if query_params.get('user_id') not in (None, '') else query_params.get('operator_id'),
+        raw_uid,
+        raw_user_source=raw_src,
+        allow_admin_delegation=True,
     )
 
     if str(machine_id).isdigit():
@@ -520,6 +569,7 @@ def check_machine_maintenance_eligibility(request, query_params: dict) -> dict:
         "machine": machine_payload,
         "user": {
             "id": target_user.id,
+            "user_source": get_user_source(target_user),
             "username": target_user.username,
             "name": target_user.get_display_name(),
             "primary_role": primary_role,
@@ -577,30 +627,26 @@ def submit_mobile_maintenance_data(request, payload: dict, files_map) -> dict:
     from django.utils.datastructures import MultiValueDict
     from apps.maintenance.services.photo_service import validate_capture_source
 
-    is_api_key_auth = isinstance(getattr(request, 'auth', None), HeroAPIKey)
-    if not is_api_key_auth:
-        # Derive submitting operator strictly from authenticated JWT user/session; reject spoofing.
-        raw_client_uid = payload.get('user_id') if payload.get('user_id') not in (None, '') else payload.get('operator_id')
-        if raw_client_uid not in (None, ''):
-            try:
-                if int(raw_client_uid) != request.user.id:
-                    raise PermissionDenied("You cannot submit maintenance under another operator's identity.")
-            except (TypeError, ValueError):
-                raise ValidationError({"user_id": "user_id must be a valid integer ID."})
-        target_user = HeroUser.objects.select_related('vendor').filter(id=request.user.id, is_active=True).first()
-        if not target_user:
-            raise PermissionDenied("Authenticated operator account is missing or inactive.")
-    else:
-        target_user = resolve_target_user(
-            request,
-            payload.get('user_id') if payload.get('user_id') not in (None, '') else payload.get('operator_id'),
-        )
+    raw_client_uid = payload.get('user_id') if payload.get('user_id') not in (None, '') else payload.get('operator_id')
+    raw_client_src = (
+        payload.get('user_source')
+        or payload.get('source_system')
+        or payload.get('source')
+        or payload.get('portal')
+    )
+    target_user = resolve_target_user(
+        request,
+        raw_client_uid,
+        raw_user_source=raw_client_src,
+        allow_admin_delegation=False,
+    )
 
-    # Never trust operator name / role / vendor supplied by client body
+    # Never trust operator name / role / vendor / source spoofing supplied by client body
     sanitized_payload = dict(payload)
     for untrusted_key in (
-        'submitted_by_id', 'submitted_by_name', 'submitted_by_role',
-        'operator_name', 'assigned_operator', 'user_role', 'vendor_name', 'vendor_id',
+        'submitted_by_id', 'submitted_by_user_id', 'submitted_by_source',
+        'submitted_by_username', 'submitted_by_name', 'submitted_by_role',
+        'operator_name', 'assigned_operator', 'user_role', 'role', 'vendor_name', 'vendor_id',
     ):
         sanitized_payload.pop(untrusted_key, None)
 
@@ -665,7 +711,13 @@ def submit_mobile_maintenance_data(request, payload: dict, files_map) -> dict:
         "approval_status": submission.approval_status,
         "machine_id": submission.machine_id,
         "machine_number": submission.machine_number,
-        "user_id": submission.submitted_by_id,
+        "user_id": submission.effective_user_id,
+        "user_source": submission.submitted_by_source,
+        "authenticated_username": submission.submitted_by_username,
+        "submitted_by_id": submission.submitted_by_id,
+        "submitted_by_user_id": submission.submitted_by_user_id,
+        "submitted_by_source": submission.submitted_by_source,
+        "submitted_by_username": submission.submitted_by_username,
         "submitted_by_name": submission.submitted_by_name,
         "submitted_by_role": submission.submitted_by_role,
         "frequency": submission.frequency.code,
@@ -813,68 +865,39 @@ def get_mobile_maintenance_list(request, query_params: dict) -> dict:
         machine_info = serialize_machine_info(machine_obj, include_assignment=True)
 
     is_api_key_auth = isinstance(getattr(request, 'auth', None), HeroAPIKey)
+    raw_list_source = (
+        query_params.get('user_source')
+        or query_params.get('source_system')
+        or query_params.get('source')
+        or query_params.get('portal')
+    )
+    operator_source = normalize_user_source(raw_list_source, default=get_user_source(request.user)) if (raw_list_source or operator_id) else None
     operator_user = None
     if operator_id not in (None, ''):
-        try:
-            op_int = int(operator_id)
-        except (TypeError, ValueError):
-            raise ValidationError({"operator_id": "operator_id must be a valid integer ID."})
-        if not is_api_key_auth and op_int != request.user.id and not is_pm_admin(request.user):
+        op_str = str(operator_id).strip()
+        auth_src = get_user_source(request.user)
+        if not is_api_key_auth and (op_str != str(request.user.id) or (operator_source and operator_source != auth_src)) and not is_pm_admin(request.user):
             raise PermissionDenied("You are not authorized to view another operator's assigned machines.")
         key_owner = getattr(request.auth, 'user', None) if is_api_key_auth else None
-        if key_owner is not None and not is_pm_admin(key_owner) and op_int != key_owner.id:
+        if key_owner is not None and not is_pm_admin(key_owner) and (op_str != str(key_owner.id) or operator_source != 'HERO'):
             raise PermissionDenied("API key cannot query another operator's assigned machines.")
-        operator_user = HeroUser.objects.select_related('vendor').filter(id=op_int, is_active=True).first()
+        if operator_source == 'ILANCE':
+            operator_user = ILanceService.fetch_ilance_user_by_id(op_str)
+        elif op_str.isdigit():
+            operator_user = HeroUser.objects.select_related('vendor').filter(id=int(op_str), is_active=True).first()
     elif not is_api_key_auth and not is_pm_admin(request.user):
-        operator_user = HeroUser.objects.select_related('vendor').filter(id=request.user.id, is_active=True).first()
+        if get_user_source(request.user) == 'ILANCE':
+            operator_user = request.user
+        else:
+            operator_user = HeroUser.objects.select_related('vendor').filter(id=request.user.id, is_active=True).first()
     elif is_api_key_auth and getattr(request.auth, 'user', None) and not is_pm_admin(request.auth.user):
         operator_user = HeroUser.objects.select_related('vendor').filter(id=request.auth.user.id, is_active=True).first()
 
-    # Role -> Frequency mappings
-    role_mappings_qs = RoleFrequencyMapping.objects.select_related('frequency').filter(
-        is_active=True,
-        frequency__is_active=True,
-    ).order_by('role_code', 'frequency__sort_order')
-
-    if role_filter:
-        role_mappings_qs = role_mappings_qs.filter(role_code=role_filter)
-    elif operator_user is not None and not is_pm_admin(operator_user):
-        allowed_for_op = get_user_allowed_frequencies(operator_user, for_submit=False)
-        role_mappings_qs = role_mappings_qs.filter(
-            role_code__in=get_user_role_codes(operator_user),
-            frequency__code__in=allowed_for_op,
-        )
-
-    roles_by_freq = {}
-    role_assignments = {}
-    allowed_freqs_for_role = set()
-    for rm in role_mappings_qs:
-        roles_by_freq.setdefault(rm.frequency.code, []).append(
-            {"role_code": rm.role_code, "role_name": rm.role_name}
-        )
-        role_assignments.setdefault(
-            rm.role_code,
-            {"role_code": rm.role_code, "role_name": rm.role_name, "frequencies": []},
-        )
-        if rm.frequency.code not in role_assignments[rm.role_code]["frequencies"]:
-            role_assignments[rm.role_code]["frequencies"].append(rm.frequency.code)
-        allowed_freqs_for_role.add(rm.frequency.code)
-
-    if role_filter:
-        all_rm = RoleFrequencyMapping.objects.select_related('frequency').filter(
-            is_active=True, frequency__is_active=True
-        )
-        roles_by_freq = {}
-        for rm in all_rm:
-            roles_by_freq.setdefault(rm.frequency.code, []).append(
-                {"role_code": rm.role_code, "role_name": rm.role_name}
-            )
-
+    # Frequencies are derived directly from active MaintenanceFrequencyMaster configuration
+    # without filtering by manually configured PM role mappings.
     freqs_qs = MaintenanceFrequencyMaster.objects.filter(is_active=True).order_by('sort_order', 'id')
     if freq_filter and freq_filter != 'ALL':
         freqs_qs = freqs_qs.filter(code=freq_filter)
-    if role_filter or (operator_user is not None and not is_pm_admin(operator_user)):
-        freqs_qs = freqs_qs.filter(code__in=allowed_freqs_for_role)
     target_freqs = list(freqs_qs)
     target_freq_codes = {f.code for f in target_freqs}
     freq_by_code = {f.code: f for f in target_freqs}
@@ -908,7 +931,7 @@ def get_mobile_maintenance_list(request, query_params: dict) -> dict:
             "frequency_name": f.name,
             "interval_hours": f.interval_hours,
             "interval_days": f.interval_days,
-            "assigned_roles": roles_by_freq.get(f.code, []),
+            "assigned_roles": [],
             "categories": {"MACHINE": [], "ENGINE": []},
             "items": [],
         }
@@ -936,14 +959,9 @@ def get_mobile_maintenance_list(request, query_params: dict) -> dict:
         item_freqs = [m.frequency.code for m in sorted(active_maps, key=lambda x: x.frequency.sort_order)]
         map_by_freq_code = {m.frequency.code: m for m in active_maps}
 
-        if (freq_filter and freq_filter != 'ALL') or role_filter:
+        if freq_filter and freq_filter != 'ALL':
             if not any(fc in target_freq_codes for fc in item_freqs):
                 continue
-
-        assigned_roles_dedup = {}
-        for fc in item_freqs:
-            for r_info in roles_by_freq.get(fc, []):
-                assigned_roles_dedup[r_info["role_code"]] = r_info
 
         item_payload = {
             "id": item.id,
@@ -958,7 +976,7 @@ def get_mobile_maintenance_list(request, query_params: dict) -> dict:
             "category_name": item.category.name,
             "description": item.description,
             "frequencies": item_freqs,
-            "assigned_roles": list(assigned_roles_dedup.values()),
+            "assigned_roles": [],
             "remarks": item.remarks,
             "special_instructions": item.special_instructions,
             "service_interval": item.service_interval,
@@ -997,7 +1015,13 @@ def get_mobile_maintenance_list(request, query_params: dict) -> dict:
     if freq_filter and freq_filter != 'ALL':
         subs_qs = subs_qs.filter(frequency__code=freq_filter)
     if operator_id not in (None, ''):
-        subs_qs = subs_qs.filter(submitted_by_id=int(operator_id))
+        op_str = str(operator_id).strip()
+        if operator_source:
+            subs_qs = subs_qs.filter(submitted_by_source=operator_source)
+        if op_str.isdigit():
+            subs_qs = subs_qs.filter(Q(submitted_by_user_id=op_str) | Q(submitted_by_id=int(op_str)))
+        else:
+            subs_qs = subs_qs.filter(submitted_by_user_id=op_str)
     if from_date:
         subs_qs = subs_qs.filter(submission_date__gte=from_date)
     if to_date:
@@ -1110,7 +1134,9 @@ def get_mobile_maintenance_list(request, query_params: dict) -> dict:
                         "submission_date": latest_any.submission_date.isoformat() if latest_any else None,
                         "submitted_at": latest_any.submitted_at.isoformat() if latest_any else None,
                         "operator": latest_any.submitted_by_name if latest_any else assigned_op,
-                        "operator_id": latest_any.submitted_by_id if latest_any else None,
+                        "operator_id": latest_any.effective_user_id if latest_any else None,
+                        "user_source": latest_any.submitted_by_source if latest_any else None,
+                        "authenticated_username": latest_any.submitted_by_username if latest_any else None,
                         "hour_meter_reading": float(latest_any.hour_meter_reading) if latest_any else (m.engine_hours or 0),
                         "completion_status": item_resp.status if item_resp else (latest_any.status if latest_any else None),
                         "approval_status": latest_any.approval_status if latest_any else None,
@@ -1161,7 +1187,7 @@ def get_mobile_maintenance_list(request, query_params: dict) -> dict:
         "machine": machine_info,
         "machines": authorized_machines,
         "categories": categories,
-        "role_assignments": list(role_assignments.values()),
+        "role_assignments": [],
         "total_checklist_items": len(checklist_items),
         "checklist_items": checklist_items,
         "frequency_wise_checklists": list(freq_wise_buckets.values()),

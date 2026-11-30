@@ -1698,8 +1698,8 @@ export const PmFormPage = () => {
 
       {allowedFrequencies.length === 0 ? (
         <div className="empty-state">
-          <h3>No Maintenance Checklists Assigned to Your Role</h3>
-          <p>Contact an Administrator if you need Operator, Field Engineer, or Area Manager checklist permissions.</p>
+          <h3>No Configured Maintenance Checklists Available</h3>
+          <p>No active configured maintenance frequencies are currently available for your account.</p>
         </div>
       ) : (
         <form onSubmit={handleSubmit} noValidate style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>

@@ -5,13 +5,15 @@ from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import AccessToken
 
+from .ilance_service import ILanceService
 from .models import HeroAPIKey, HeroUser
 
 
 class HeroJWTAuthentication(authentication.BaseAuthentication):
     """
-    Authenticates requests using JWT Bearer tokens issued by the existing HERO backend.
-    Resolves users directly from HERO's `authentication_user` table without duplicating users.
+    Authenticates Bearer JWT tokens issued by either:
+    - HERO Portal (SimpleJWT, resolved against `authentication_user` in `hero_hdd_db`)
+    - iLance / iLync Portal (resolved strictly from verified iLance identity without creating duplicate HERO users)
     """
 
     keyword = 'Bearer'
@@ -28,6 +30,11 @@ class HeroJWTAuthentication(authentication.BaseAuthentication):
         raw_token = parts[1].strip()
         if not raw_token:
             return None
+
+        source = ILanceService.detect_jwt_source(raw_token)
+        if source == 'ILANCE':
+            ilance_user = ILanceService.verify_ilance_jwt(raw_token)
+            return (ilance_user, {'source': 'ILANCE', 'raw_token': raw_token})
 
         try:
             token = AccessToken(raw_token)

@@ -93,6 +93,93 @@ class HeroUser(_HeroReadOnlyModelMixin):
         return f"{self.get_display_name()} ({self.username})"
 
 
+class ILanceUser:
+    """
+    In-memory authenticated principal representing an iLance / iLync portal user.
+    Avoids duplicating iLance accounts into HERO's `authentication_user` table while
+    exposing a consistent identity, role, and hierarchy interface to PM services.
+    """
+
+    user_source = 'ILANCE'
+
+    def __init__(
+        self,
+        user_id: str,
+        username: str = '',
+        full_name: str = '',
+        email: str = '',
+        phone_number: str = '',
+        employee_id: str = '',
+        role: str = 'OPERATOR',
+        role_codes: list[str] | None = None,
+        is_active: bool = True,
+        is_superuser: bool = False,
+        vendor_id: int | None = None,
+        vendor_ids: list[int] | None = None,
+        vendor_external_ids: list[str] | None = None,
+        assigned_machine_ids: list[str] | None = None,
+        explicit_frequencies: list[str] | None = None,
+        explicit_activities: list[str] | None = None,
+        can_submit_maintenance: bool = True,
+        hierarchy: dict | None = None,
+    ):
+        self.id = str(user_id).strip()
+        self.external_user_id = self.id
+        self.username = (username or employee_id or phone_number or email or self.id).strip()
+        self.first_name = ''
+        self.last_name = ''
+        self.full_name = (full_name or self.username).strip()
+        if ' ' in self.full_name:
+            parts = self.full_name.split(' ', 1)
+            self.first_name, self.last_name = parts[0], parts[1]
+        else:
+            self.first_name = self.full_name
+        self.email = (email or '').strip()
+        self.phone_number = (phone_number or '').strip()
+        self.employee_id = (employee_id or '').strip()
+        self.role = (role or 'VIEWER').strip()
+        self.role_codes = list(role_codes) if role_codes is not None else [self.role.upper()]
+        self.is_active = bool(is_active)
+        self.is_superuser = bool(is_superuser)
+        self.vendor_id = vendor_id
+        self.vendor_ids = vendor_ids  # None = unrestricted/enterprise; list = scoped vendor IDs
+        self.vendor_external_ids = list(vendor_external_ids) if vendor_external_ids else []
+        self.assigned_machine_ids = (
+            [str(m).strip() for m in assigned_machine_ids if str(m).strip()]
+            if assigned_machine_ids is not None
+            else None
+        )
+        self.explicit_frequencies = (
+            [str(f).strip().upper() for f in explicit_frequencies if str(f).strip()]
+            if explicit_frequencies is not None
+            else None
+        )
+        self.explicit_activities = (
+            [str(a).strip() for a in explicit_activities if str(a).strip()]
+            if explicit_activities is not None
+            else None
+        )
+        self.can_submit_maintenance = bool(can_submit_maintenance)
+        self.hierarchy = dict(hierarchy or {})
+
+    @property
+    def is_authenticated(self):
+        return True
+
+    @property
+    def is_anonymous(self):
+        return False
+
+    def get_full_name(self):
+        return self.full_name
+
+    def get_display_name(self):
+        return self.full_name or self.username or self.id
+
+    def __str__(self):
+        return f"{self.get_display_name()} (ILANCE:{self.id})"
+
+
 class HeroAPIKey(_HeroReadOnlyModelMixin):
     user = models.ForeignKey(HeroUser, on_delete=models.CASCADE, related_name='api_keys', null=True, blank=True)
     name = models.CharField(max_length=100)

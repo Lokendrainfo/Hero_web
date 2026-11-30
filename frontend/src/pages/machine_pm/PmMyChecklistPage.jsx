@@ -141,10 +141,7 @@ export const PmMyChecklistPage = () => {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px' }}>
             {frequencies.map((freq) => {
               const isSelected = selectedFreq === freq.code;
-              const assignedNames = (freq.assigned_roles || [])
-                .filter((r) => r.role_code !== 'ADMIN')
-                .map((r) => r.role_name)
-                .join(', ');
+              const activityCount = Number(freq.checklist_item_count || 0);
               return (
                 <button
                   key={freq.code}
@@ -166,7 +163,7 @@ export const PmMyChecklistPage = () => {
                     {freq.can_view ? <LucideCheckCircle2 size={14} color="var(--live)" /> : <LucideLock size={14} />}
                   </div>
                   <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-                    Role: {assignedNames || 'Admin'} · {freq.checklist_item_count} activities
+                    {activityCount} {activityCount === 1 ? 'configured activity' : 'configured activities'}
                   </div>
                 </button>
               );
@@ -217,7 +214,7 @@ export const PmMyChecklistPage = () => {
       ) : (
         <div className="empty-state">
           <h3>No accessible checklist</h3>
-          <p>Your account does not have an assigned maintenance checklist frequency with configured activities.</p>
+          <p>No active configured maintenance checklist activities are currently available.</p>
         </div>
       )}
     </div>

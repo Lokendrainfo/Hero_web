@@ -18,11 +18,19 @@ NOT_ASSIGNED_LABEL = 'Not Assigned'
 def get_user_vendor_ids(user):
     """
     Returns None when user has unrestricted cross-vendor access (Admin or internal non-vendor oversight roles),
-    or a list of authorized vendor IDs when scoped to specific vendor(s) or Operator role.
+    or a list of authorized vendor IDs when scoped to specific vendor(s) or HERO Operator role.
     """
     if not user or not getattr(user, 'is_authenticated', False):
         return []
     if is_pm_admin(user):
+        return None
+
+    if str(getattr(user, 'user_source', 'HERO')).upper() == 'ILANCE':
+        ilance_vendors = getattr(user, 'vendor_ids', None)
+        if ilance_vendors is not None:
+            return list(ilance_vendors)
+        if getattr(user, 'vendor_id', None):
+            return [int(user.vendor_id)]
         return None
 
     active_vendor_ids = list(
@@ -226,19 +234,84 @@ def resolve_assigned_operator_info(machine: HeroMachine) -> dict:
     }
 
 
+def _machine_matches_ilance_external_vendors(machine: HeroMachine, vendor_external_ids: list[str]) -> bool:
+    if not vendor_external_ids:
+        return False
+    ext_set = {str(v).strip() for v in vendor_external_ids if str(v).strip()}
+    if getattr(machine, 'vendor', None) and getattr(machine.vendor, 'external_vendor_id', None):
+        if str(machine.vendor.external_vendor_id).strip() in ext_set:
+            return True
+    partners = getattr(machine, 'partners', None) or []
+    if isinstance(partners, list):
+        for p in partners:
+            if isinstance(p, dict):
+                pid = p.get('id') or p.get('vendorId') or p.get('externalVendorId') or p.get('external_vendor_id')
+                if pid and str(pid).strip() in ext_set:
+                    return True
+            elif p and str(p).strip() in ext_set:
+                return True
+    return False
+
+
+def _ilance_user_matches_machine_operator(user, machine: HeroMachine) -> bool:
+    op = getattr(machine, 'operator', None)
+    if not isinstance(op, dict) or not op:
+        return False
+    user_keys = {
+        str(v).strip().lower()
+        for v in (
+            getattr(user, 'id', None),
+            getattr(user, 'external_user_id', None),
+            getattr(user, 'username', None),
+            getattr(user, 'employee_id', None),
+            getattr(user, 'phone_number', None),
+        )
+        if v not in (None, '')
+    }
+    for k in ('user_id', 'id', 'external_user_id', 'employee_id', 'username', 'phone_number', 'phone', 'mobile'):
+        val = op.get(k)
+        if val not in (None, '') and str(val).strip().lower() in user_keys:
+            return True
+    return False
+
+
 def is_user_authorized_for_machine(user, machine: HeroMachine) -> tuple[bool, str]:
     """
     Validates whether `user` is currently authorized to view/perform maintenance for `machine`
-    based on HERO RBAC, active vendor assignment, and explicit machine-operator assignment.
+    based on HERO RBAC + operator assignments (for HERO users) or iLance role/hierarchy scope (for iLance users).
     """
     if not user or not getattr(user, 'is_authenticated', False) or not getattr(user, 'is_active', False):
-        return False, "Authenticated HERO user is missing or inactive."
+        return False, "Authenticated user is missing or inactive."
 
     if is_pm_admin(user):
         return True, ""
 
     role_codes = get_user_role_codes(user)
     allowed_vendor_ids = get_user_vendor_ids(user)
+
+    if str(getattr(user, 'user_source', 'HERO')).upper() == 'ILANCE':
+        assigned_machines = getattr(user, 'assigned_machine_ids', None)
+        if assigned_machines is not None:
+            machine_tokens = {
+                str(v).strip().lower()
+                for v in (machine.id, machine.code, machine.serial_number, machine.machine_chassis_no)
+                if v not in (None, '')
+            }
+            allowed_tokens = {str(x).strip().lower() for x in assigned_machines}
+            if not (machine_tokens & allowed_tokens):
+                return False, "iLance user is not authorized for this machine."
+
+        vendor_ext_ids = getattr(user, 'vendor_external_ids', None) or []
+        if allowed_vendor_ids is not None or vendor_ext_ids:
+            if allowed_vendor_ids and machine.vendor_id in allowed_vendor_ids:
+                return True, ""
+            if vendor_ext_ids and _machine_matches_ilance_external_vendors(machine, vendor_ext_ids):
+                return True, ""
+            if _ilance_user_matches_machine_operator(user, machine):
+                return True, ""
+            return False, "iLance user is not authorized for this vendor's machine."
+
+        return True, ""
 
     if 'OPERATOR' in role_codes:
         op_info = resolve_assigned_operator_info(machine)
@@ -266,7 +339,8 @@ def get_authorized_machines_queryset(user, vendor_id=None, search=None):
     qs = HeroMachine.objects.select_related('vendor').all().order_by('id')
     allowed_vendor_ids = get_user_vendor_ids(user)
     role_codes = get_user_role_codes(user)
-    is_operator_scoped = ('OPERATOR' in role_codes) and not is_pm_admin(user)
+    is_ilance = str(getattr(user, 'user_source', 'HERO')).upper() == 'ILANCE'
+    is_operator_scoped = (not is_ilance) and ('OPERATOR' in role_codes) and not is_pm_admin(user)
 
     if is_operator_scoped:
         candidate_qs = qs.filter(
@@ -276,6 +350,14 @@ def get_authorized_machines_queryset(user, vendor_id=None, search=None):
         if not authorized_ids:
             return qs.none()
         qs = qs.filter(id__in=authorized_ids)
+    elif is_ilance and not is_pm_admin(user):
+        assigned_machines = getattr(user, 'assigned_machine_ids', None)
+        vendor_ext_ids = getattr(user, 'vendor_external_ids', None) or []
+        if assigned_machines is not None or allowed_vendor_ids is not None or vendor_ext_ids:
+            authorized_ids = [m.id for m in qs if is_user_authorized_for_machine(user, m)[0]]
+            if not authorized_ids:
+                return qs.none()
+            qs = qs.filter(id__in=authorized_ids)
     elif allowed_vendor_ids is not None:
         if not allowed_vendor_ids:
             return qs.none()

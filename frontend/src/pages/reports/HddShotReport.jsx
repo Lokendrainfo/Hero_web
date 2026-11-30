@@ -10,7 +10,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Layers,
-  Calendar,
   Truck,
   Hash,
   Ruler,
@@ -18,7 +17,6 @@ import {
   MapPin,
   Clock,
   Table,
-  Info,
   TrendingUp,
   TrendingDown
 } from 'lucide-react';
@@ -246,7 +244,6 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
   }, [dmsRows]);
 
   const executionSummary = execution_summary;
-  const bounds = executionSummary?.bounds;
   const weekDays = executionSummary?.week_days || [];
   const execRows = executionSummary?.rows || [];
   const execTotals = executionSummary?.totals;
@@ -803,63 +800,6 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
       ) : activeTab === 'execution' ? (
         /* TAB 1: EXECUTION SUMMARY TABLE (PTD / MTD / WEEKLY / DELTA) */
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-          {/* Period Metadata Strip */}
-          {bounds && (
-            <div
-              style={{
-                background: 'var(--bg-card)',
-                border: '1px solid var(--border)',
-                borderRadius: '8px',
-                padding: '0.85rem 1rem',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '0.6rem'
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                    <Calendar size={15} style={{ color: '#0F2C59' }} />
-                    <span style={{ fontSize: '0.85rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                      HERO Reporting Boundaries
-                    </span>
-                  </div>
-                  <span style={{ fontSize: '0.73rem', background: 'rgba(15, 44, 89, 0.1)', color: '#0F2C59', padding: '2px 8px', borderRadius: '10px', fontWeight: 600 }}>
-                    Report Date: {bounds.selected_date_str}
-                  </span>
-                  <span style={{ fontSize: '0.73rem', background: 'rgba(0, 92, 138, 0.1)', color: '#005C8A', padding: '2px 8px', borderRadius: '10px', fontWeight: 600 }}>
-                    PTD Start: Machine-Specific
-                  </span>
-                  <span style={{ fontSize: '0.73rem', background: 'rgba(100, 116, 139, 0.1)', color: '#475569', padding: '2px 8px', borderRadius: '10px' }}>
-                    Timezone: Asia/Kolkata
-                  </span>
-                </div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  <Info size={13} /> Calendar days inclusive &bull; Eligible completed HDD shots only
-                </div>
-              </div>
-
-              {/* Period badges */}
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-                <div style={{ fontSize: '0.75rem', padding: '5px 10px', borderRadius: '6px', background: 'rgba(0, 92, 138, 0.08)', border: '1px solid rgba(0, 92, 138, 0.25)', color: '#005C8A' }} title="PTD (Production Till Date) is calculated individually per machine from its verified production start date through the selected report date">
-                  <strong style={{ marginRight: '4px' }}>PTD (Production Till Date):</strong> Machine-Specific Start Dates to {bounds.selected_date_str}
-                </div>
-                <div style={{ fontSize: '0.75rem', padding: '5px 10px', borderRadius: '6px', background: 'rgba(30, 112, 152, 0.08)', border: '1px solid rgba(30, 112, 152, 0.25)', color: '#1E7098' }}>
-                  <strong style={{ marginRight: '4px' }}>Previous Month:</strong> {bounds.prev_month?.label}
-                </div>
-                <div style={{ fontSize: '0.75rem', padding: '5px 10px', borderRadius: '6px', background: 'rgba(0, 153, 216, 0.08)', border: '1px solid rgba(0, 153, 216, 0.25)', color: '#007bb0' }}>
-                  <strong style={{ marginRight: '4px' }}>MTD:</strong> {bounds.mtd?.label}
-                </div>
-                <div style={{ fontSize: '0.75rem', padding: '5px 10px', borderRadius: '6px', background: 'rgba(153, 204, 229, 0.25)', border: '1px solid rgba(153, 204, 229, 0.6)', color: '#0F2C59' }}>
-                  <strong style={{ marginRight: '4px' }}>Previous Week:</strong> {bounds.prev_week?.label}
-                </div>
-                <div style={{ fontSize: '0.75rem', padding: '5px 10px', borderRadius: '6px', background: 'rgba(15, 44, 89, 0.08)', border: '1px solid rgba(15, 44, 89, 0.25)', color: '#0F2C59' }}>
-                  <strong style={{ marginRight: '4px' }}>Current Week:</strong> {bounds.current_week?.label}
-                </div>
-              </div>
-            </div>
-          )}
-
           {/* Search bar inside Execution Summary tab */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
             <div style={{ position: 'relative', minWidth: '260px', flex: '1 1 260px', maxWidth: '400px' }}>

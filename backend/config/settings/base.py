@@ -58,6 +58,7 @@ INSTALLED_APPS = [
     'apps.notifications',
     'apps.dashboard',
     'apps.reports',
+    'apps.report_scheduler',
     'apps.integrations',
     'apps.machine_shift',
     'apps.planner',
@@ -244,6 +245,28 @@ BHARATNET_API_PASSWORD = os.environ.get('BHARATNET_API_PASSWORD', 'BharatNet@202
 BHARATNET_ALLOWED_CIRCLES = os.environ.get('BHARATNET_ALLOWED_CIRCLES', '*')
 BHARATNET_CLIENT_KEY = os.environ.get('BHARATNET_CLIENT_KEY', '')
 HERO_PUBLIC_URL = os.environ.get('HERO_PUBLIC_URL', 'https://hero.pramaanu.co.in')
+PM_BACKEND_INTERNAL_URL = os.environ.get('PM_BACKEND_INTERNAL_URL', 'http://127.0.0.1:8001/api/v1')
+HERO_PM_API_KEY = os.environ.get('HERO_PM_API_KEY', '')
+
+# Report Email Scheduler & SMTP Configuration
+EMAIL_HOST = os.environ.get('EMAIL_HOST', '')
+EMAIL_PORT = int(os.environ.get('EMAIL_PORT', 587) or 587)
+EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True') == 'True'
+EMAIL_USE_SSL = os.environ.get('EMAIL_USE_SSL', 'False') == 'True'
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
+DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'HERO Portal Reports <noreply@hero.pramaanu.co.in>')
+EMAIL_BACKEND = os.environ.get(
+    'EMAIL_BACKEND',
+    'django.core.mail.backends.smtp.EmailBackend'
+    if EMAIL_HOST
+    else 'django.core.mail.backends.filebased.EmailBackend',
+)
+EMAIL_FILE_PATH = os.environ.get('EMAIL_FILE_PATH', str(MEDIA_ROOT / 'email_outbox'))
+EMAIL_MAX_ATTACHMENT_BYTES = int(os.environ.get('EMAIL_MAX_ATTACHMENT_BYTES', 8 * 1024 * 1024))
+REPORT_SCHEDULER_STORAGE_DIR = MEDIA_ROOT / 'report_scheduler_exports'
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', os.environ.get('REDIS_URL', 'redis://localhost:6379/0'))
+CELERY_TIMEZONE = TIME_ZONE
 
 
 

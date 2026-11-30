@@ -343,6 +343,9 @@ class MaintenanceApprovalReviewSerializer(serializers.ModelSerializer):
 class MaintenanceSubmissionListSerializer(serializers.ModelSerializer):
     frequency_code = serializers.CharField(source='frequency.code', read_only=True)
     frequency_name = serializers.CharField(source='frequency.name', read_only=True)
+    user_id = serializers.SerializerMethodField()
+    user_source = serializers.CharField(source='submitted_by_source', read_only=True)
+    authenticated_username = serializers.CharField(source='submitted_by_username', read_only=True)
     photo_count = serializers.SerializerMethodField()
     video_count = serializers.SerializerMethodField()
     location_count = serializers.SerializerMethodField()
@@ -354,13 +357,18 @@ class MaintenanceSubmissionListSerializer(serializers.ModelSerializer):
             'machine_name', 'machine_model', 'machine_type',
             'vendor_id', 'vendor_name', 'assigned_operator',
             'frequency_code', 'frequency_name', 'hour_meter_reading',
-            'submitted_by_id', 'submitted_by_name', 'submitted_by_role',
+            'user_id', 'user_source', 'authenticated_username',
+            'submitted_by_id', 'submitted_by_user_id', 'submitted_by_source',
+            'submitted_by_username', 'submitted_by_name', 'submitted_by_role',
             'status', 'approval_status', 'total_items',
             'completed_items_count', 'not_completed_items_count',
             'photo_count', 'video_count', 'location_count', 'general_remarks',
             'submission_date', 'scheduled_due_date', 'completion_deadline_date', 'schedule_snapshot',
             'submitted_at', 'is_locked',
         ]
+
+    def get_user_id(self, obj):
+        return obj.effective_user_id
 
     def get_photo_count(self, obj):
         return obj.photos.count()
@@ -388,7 +396,7 @@ class MaintenanceAuditLogSerializer(serializers.ModelSerializer):
         model = MaintenanceAuditLog
         fields = [
             'id', 'entity_type', 'entity_id', 'action',
-            'actor_id', 'actor_username', 'actor_role',
+            'actor_id', 'actor_user_id', 'actor_source', 'actor_username', 'actor_role',
             'machine_id', 'frequency_code', 'details',
             'ip_address', 'created_at',
         ]

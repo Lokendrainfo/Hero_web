@@ -167,3 +167,16 @@ PM_SOP_EXCEL_PATH = os.environ.get(
     r'C:\Users\Lokendra\Downloads\Standard Operating Procedure- A600V2.xlsx',
 )
 
+# Dual-Portal Authentication (HERO + iLance / iLync)
+ILANCE_BASE_URL = os.environ.get('ILANCE_BASE_URL') or os.environ.get('ILYNC_BASE_URL', 'https://ilync.tech')
+ILYNC_BASE_URL = ILANCE_BASE_URL
+ILANCE_JWT_SECRET = os.environ.get('ILANCE_JWT_SECRET') or os.environ.get('ILYNC_JWT_SECRET', '')
+ILANCE_JWT_ALGORITHMS = [
+    a.strip()
+    for a in os.environ.get('ILANCE_JWT_ALGORITHMS', 'HS256,HS384,HS512').split(',')
+    if a.strip()
+]
+ILANCE_API_TOKEN = os.environ.get('ILANCE_API_TOKEN') or os.environ.get('ILYNC_API_TOKEN', '')
+ILYNC_PHONE_NUMBER = os.environ.get('ILYNC_PHONE_NUMBER') or os.environ.get('ILANCE_PHONE_NUMBER', '')
+ILYNC_PASSWORD = os.environ.get('ILYNC_PASSWORD') or os.environ.get('ILANCE_PASSWORD', '')
+

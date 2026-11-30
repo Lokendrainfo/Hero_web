@@ -280,8 +280,23 @@ class MaintenanceSubmission(models.Model):
     )
     hour_meter_reading = models.DecimalField(max_digits=12, decimal_places=2)
 
-    # Validated HERO User Master ID (stored in `hero_hdd_db`)
-    submitted_by_id = models.BigIntegerField(db_index=True)
+    USER_SOURCE_HERO = 'HERO'
+    USER_SOURCE_ILANCE = 'ILANCE'
+    USER_SOURCE_CHOICES = (
+        (USER_SOURCE_HERO, 'HERO'),
+        (USER_SOURCE_ILANCE, 'iLance'),
+    )
+
+    # Validated HERO or iLance User ID + immutable point-in-time identity snapshot
+    submitted_by_id = models.BigIntegerField(null=True, blank=True, db_index=True)
+    submitted_by_user_id = models.CharField(max_length=128, blank=True, default='', db_index=True)
+    submitted_by_source = models.CharField(
+        max_length=20,
+        choices=USER_SOURCE_CHOICES,
+        default=USER_SOURCE_HERO,
+        db_index=True,
+    )
+    submitted_by_username = models.CharField(max_length=150, blank=True, default='', db_index=True)
     submitted_by_name = models.CharField(max_length=255)
     submitted_by_role = models.CharField(max_length=60, db_index=True)
 
@@ -310,9 +325,16 @@ class MaintenanceSubmission(models.Model):
         indexes = [
             models.Index(fields=['machine_id', 'frequency', 'submission_date']),
             models.Index(fields=['submitted_by_id', 'submitted_at']),
+            models.Index(fields=['submitted_by_source', 'submitted_by_user_id', 'submitted_at']),
             models.Index(fields=['vendor_id', 'submitted_at']),
             models.Index(fields=['status', 'approval_status']),
         ]
+
+    @property
+    def effective_user_id(self):
+        if self.submitted_by_source == self.USER_SOURCE_HERO and self.submitted_by_id is not None:
+            return self.submitted_by_id
+        return self.submitted_by_user_id or (str(self.submitted_by_id) if self.submitted_by_id is not None else '')
 
     def __str__(self):
         return f"{self.submission_number} | {self.machine_number} | {self.frequency.code}"
@@ -369,7 +391,9 @@ class MaintenanceChecklistResponse(models.Model):
     photo_requirements_snapshot = models.JSONField(default=list, blank=True)
     video_requirements_snapshot = models.JSONField(default=list, blank=True)
     location_requirements_snapshot = models.JSONField(default=list, blank=True)
-    responded_by_id = models.BigIntegerField(db_index=True)
+    responded_by_id = models.BigIntegerField(null=True, blank=True, db_index=True)
+    responded_by_user_id = models.CharField(max_length=128, blank=True, default='', db_index=True)
+    responded_by_source = models.CharField(max_length=20, default='HERO', db_index=True)
     responded_at = models.DateTimeField(default=timezone.now)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -925,7 +949,9 @@ class MaintenancePhotoAttachment(models.Model):
         on_delete=models.PROTECT,
         related_name='photos',
     )
-    uploaded_by_id = models.BigIntegerField(db_column='user_id', db_index=True)
+    uploaded_by_id = models.BigIntegerField(db_column='user_id', null=True, blank=True, db_index=True)
+    uploaded_by_user_id = models.CharField(max_length=128, blank=True, default='', db_index=True)
+    uploaded_by_source = models.CharField(max_length=20, default='HERO', db_index=True)
     frequency_code = models.CharField(max_length=30, db_index=True)
     photo_data = models.BinaryField(default=b'')
     file = models.FileField(upload_to='pm_photos/%Y/%m/%d/', null=True, blank=True, default=None)
@@ -1016,7 +1042,9 @@ class MaintenanceVideoAttachment(models.Model):
         on_delete=models.PROTECT,
         related_name='videos',
     )
-    uploaded_by_id = models.BigIntegerField(db_column='user_id', db_index=True)
+    uploaded_by_id = models.BigIntegerField(db_column='user_id', null=True, blank=True, db_index=True)
+    uploaded_by_user_id = models.CharField(max_length=128, blank=True, default='', db_index=True)
+    uploaded_by_source = models.CharField(max_length=20, default='HERO', db_index=True)
     frequency_code = models.CharField(max_length=30, db_index=True)
     video_data = models.BinaryField(default=b'')
     original_filename = models.CharField(max_length=255, db_column='video_filename')
@@ -1092,7 +1120,9 @@ class MaintenanceLocationAttachment(models.Model):
         on_delete=models.PROTECT,
         related_name='location_attachments',
     )
-    captured_by_id = models.BigIntegerField(db_column='user_id', db_index=True)
+    captured_by_id = models.BigIntegerField(db_column='user_id', null=True, blank=True, db_index=True)
+    captured_by_user_id = models.CharField(max_length=128, blank=True, default='', db_index=True)
+    captured_by_source = models.CharField(max_length=20, default='HERO', db_index=True)
     frequency_code = models.CharField(max_length=30, db_index=True)
     latitude = models.FloatField(null=True, blank=True)
     longitude = models.FloatField(null=True, blank=True)
@@ -1163,6 +1193,8 @@ class MaintenanceAuditLog(models.Model):
     entity_id = models.CharField(max_length=64, db_index=True)
     action = models.CharField(max_length=60, db_index=True)
     actor_id = models.BigIntegerField(null=True, blank=True, db_index=True)
+    actor_user_id = models.CharField(max_length=128, blank=True, default='', db_index=True)
+    actor_source = models.CharField(max_length=20, default='HERO', db_index=True)
     actor_username = models.CharField(max_length=150, blank=True, default='')
     actor_role = models.CharField(max_length=60, blank=True, default='')
     machine_id = models.BigIntegerField(null=True, blank=True, db_index=True)

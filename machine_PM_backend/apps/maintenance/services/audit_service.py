@@ -1,3 +1,4 @@
+from apps.hero_integration.ilance_service import extract_user_identity
 from apps.hero_integration.permissions import get_primary_pm_role
 from apps.maintenance.models import MaintenanceAuditLog
 
@@ -21,12 +22,15 @@ def record_audit_log(
     details: dict | None = None,
     request=None,
 ):
+    ident = extract_user_identity(actor) if actor else None
     return MaintenanceAuditLog.objects.create(
         entity_type=entity_type,
         entity_id=str(entity_id),
         action=action,
-        actor_id=actor.id if (actor and getattr(actor, 'id', None)) else None,
-        actor_username=getattr(actor, 'username', '') if actor else '',
+        actor_id=ident['int_id'] if ident else None,
+        actor_user_id=ident['user_id'] if ident else '',
+        actor_source=ident['user_source'] if ident else 'HERO',
+        actor_username=ident['username'] if ident else '',
         actor_role=get_primary_pm_role(actor) if actor else '',
         machine_id=machine_id,
         frequency_code=frequency_code or '',

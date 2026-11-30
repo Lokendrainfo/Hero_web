@@ -280,8 +280,15 @@ class PhotoEvidenceListView(APIView):
         if submission_id and str(submission_id).isdigit():
             qs = qs.filter(submission_id=int(submission_id))
         user_id = request.query_params.get('user_id')
-        if user_id and str(user_id).isdigit():
-            qs = qs.filter(uploaded_by_id=int(user_id))
+        user_source = request.query_params.get('user_source')
+        if user_source:
+            qs = qs.filter(uploaded_by_source=str(user_source).strip().upper())
+        if user_id:
+            uid_str = str(user_id).strip()
+            if uid_str.isdigit():
+                qs = qs.filter(Q(uploaded_by_user_id=uid_str) | Q(uploaded_by_id=int(uid_str)))
+            else:
+                qs = qs.filter(uploaded_by_user_id=uid_str)
 
         paginator = StandardPageNumberPagination()
         page = paginator.paginate_queryset(qs, request)
@@ -329,8 +336,14 @@ def _filter_submissions_queryset(request):
     q = request.query_params
     if q.get('machine_id') and str(q.get('machine_id')).isdigit():
         qs = qs.filter(machine_id=int(q.get('machine_id')))
-    if q.get('user_id') and str(q.get('user_id')).isdigit():
-        qs = qs.filter(submitted_by_id=int(q.get('user_id')))
+    if q.get('user_source'):
+        qs = qs.filter(submitted_by_source=str(q.get('user_source')).strip().upper())
+    if q.get('user_id'):
+        uid_str = str(q.get('user_id')).strip()
+        if uid_str.isdigit():
+            qs = qs.filter(Q(submitted_by_user_id=uid_str) | Q(submitted_by_id=int(uid_str)))
+        else:
+            qs = qs.filter(submitted_by_user_id=uid_str)
     if q.get('frequency') and str(q.get('frequency')).upper() not in ('ALL', ''):
         qs = qs.filter(frequency__code=str(q.get('frequency')).strip().upper())
     if q.get('status') and str(q.get('status')).upper() not in ('ALL', ''):
@@ -369,14 +382,17 @@ class SubmissionListCreateView(APIView):
         payload = extract_submission_payload(request)
         raw_client_uid = payload.get('user_id') if payload.get('user_id') not in (None, '') else payload.get('operator_id')
         if raw_client_uid not in (None, ''):
-            try:
-                if int(raw_client_uid) != request.user.id:
-                    raise PermissionDenied("You cannot submit maintenance under another operator's identity.")
-            except (TypeError, ValueError):
-                raise ValidationError({"user_id": "user_id must be a valid integer ID."})
+            if str(raw_client_uid).strip() != str(getattr(request.user, 'id', '')).strip():
+                raise PermissionDenied("You cannot submit maintenance under another operator's identity.")
+        raw_client_src = payload.get('user_source') or payload.get('source_system') or payload.get('source')
+        if raw_client_src not in (None, ''):
+            from apps.hero_integration.ilance_service import get_user_source, normalize_user_source
+            if normalize_user_source(raw_client_src) != get_user_source(request.user):
+                raise PermissionDenied("You cannot override authenticated user_source.")
         for untrusted_key in (
-            'submitted_by_id', 'submitted_by_name', 'submitted_by_role',
-            'operator_name', 'assigned_operator', 'user_role', 'vendor_name', 'vendor_id',
+            'submitted_by_id', 'submitted_by_user_id', 'submitted_by_source',
+            'submitted_by_username', 'submitted_by_name', 'submitted_by_role',
+            'operator_name', 'assigned_operator', 'user_role', 'role', 'vendor_name', 'vendor_id',
         ):
             payload.pop(untrusted_key, None)
         payload['_require_explicit_camera'] = True
@@ -471,16 +487,18 @@ class MachineHistoryView(APIView):
 
 class UserHistoryView(APIView):
     def get(self, request, user_id=None):
-        target_user_id = user_id or request.user.id
-        try:
-            target_uid_int = int(target_user_id)
-        except (TypeError, ValueError):
-            raise ValidationError({"user_id": "Invalid user_id."})
+        from apps.hero_integration.ilance_service import get_user_source, normalize_user_source
 
-        if target_uid_int != request.user.id and not is_pm_admin(request.user):
+        target_user_id = str(user_id if user_id is not None else request.user.id).strip()
+        auth_uid_str = str(getattr(request.user, 'id', '')).strip()
+        auth_src = get_user_source(request.user)
+        raw_src = request.query_params.get('user_source')
+        target_src = normalize_user_source(raw_src, default=auth_src) if raw_src else auth_src
+
+        if (target_user_id != auth_uid_str or target_src != auth_src) and not is_pm_admin(request.user):
             # Non-admins can view their own history or same-vendor operators
             allowed_vendors = get_user_vendor_ids(request.user)
-            if allowed_vendors == []:
+            if allowed_vendors == [] or auth_src == 'ILANCE':
                 raise PermissionDenied("Not authorized to view other users' history.")
 
         allowed_machine_ids = list(get_authorized_machines_queryset(request.user).values_list('id', flat=True))
@@ -491,9 +509,13 @@ class UserHistoryView(APIView):
                 'videos',
                 'locations',
             )
-            .filter(submitted_by_id=target_uid_int, machine_id__in=allowed_machine_ids)
-            .order_by('-submitted_at', '-id')
+            .filter(machine_id__in=allowed_machine_ids, submitted_by_source=target_src)
         )
+        if target_user_id.isdigit():
+            qs = qs.filter(Q(submitted_by_user_id=target_user_id) | Q(submitted_by_id=int(target_user_id)))
+        else:
+            qs = qs.filter(submitted_by_user_id=target_user_id)
+        qs = qs.order_by('-submitted_at', '-id')
         paginator = StandardPageNumberPagination()
         page = paginator.paginate_queryset(qs, request)
         return paginator.get_paginated_response(MaintenanceSubmissionListSerializer(page, many=True).data)
@@ -564,8 +586,13 @@ class AuditLogListView(APIView):
     def get(self, request):
         qs = MaintenanceAuditLog.objects.all().order_by('-created_at', '-id')
         if not is_pm_admin(request.user):
+            from apps.hero_integration.ilance_service import extract_user_identity
+            ident = extract_user_identity(request.user)
             allowed_machine_ids = list(get_authorized_machines_queryset(request.user).values_list('id', flat=True))
-            qs = qs.filter(Q(actor_id=request.user.id) | Q(machine_id__in=allowed_machine_ids))
+            qs = qs.filter(
+                Q(actor_user_id=ident['user_id'], actor_source=ident['user_source'])
+                | Q(machine_id__in=allowed_machine_ids)
+            )
 
         entity_type = request.query_params.get('entity_type')
         if entity_type:

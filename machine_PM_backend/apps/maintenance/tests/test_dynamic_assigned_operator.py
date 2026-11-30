@@ -144,8 +144,9 @@ class TestDynamicAssignedOperatorIntegration:
         apk_ids = {m['id'] for m in apk_list['machines']}
         assert apk_ids == {m for m in pm_ids}
         assert apk_list['authenticated_operator']['id'] == op_alpha.id
-        # Operator receives only eligible frequencies (Daily, not FE 100_HOURS)
-        assert all(fc in ('DAILY', '50_HOURS') for fc in [b['frequency_code'] for b in apk_list['frequency_wise_checklists']])
+        # Operator receives active configured frequencies (without manual PM role-frequency filtering)
+        freq_codes = [b['frequency_code'] for b in apk_list['frequency_wise_checklists']]
+        assert 'DAILY' in freq_codes
 
         # Spoofing another operator's user_id/operator_id in /check or /list or /data is REJECTED (403)
         assert op_jwt.get(f'/api/v1/machine-maintenance/list?operator_id={op_beta.id}').status_code == 403

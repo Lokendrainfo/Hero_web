@@ -38,14 +38,25 @@ class TestMobileApkApis:
         client, _ = api_key_client
         m1, m2 = machines
 
-        # Operator checking 100_HOURS (FE frequency) -> eligible=False
-        res_inelig = client.get(
+        # Operator checking 100_HOURS -> eligible=True (no manual PM role-frequency block)
+        res_op_100 = client.get(
             f'/api/v1/machine-maintenance/check?machine_id={m1.id}&user_id={users["operator"].id}&frequency=100_HOURS'
         )
+        assert res_op_100.status_code == 200
+        d = res_op_100.json()['data']
+        assert d['eligible'] is True
+        assert d['checks']['role_authorized'] is True
+
+        # Read-only VIEWER checking DAILY -> eligible=False (role_authorized=False)
+        from apps.hero_integration.models import HeroUser
+        viewer_u = HeroUser.objects.create(username='apk_viewer_check', role='VIEWER', is_active=True)
+        res_inelig = client.get(
+            f'/api/v1/machine-maintenance/check?machine_id={m1.id}&user_id={viewer_u.id}&frequency=DAILY'
+        )
         assert res_inelig.status_code == 200
-        d = res_inelig.json()['data']
-        assert d['eligible'] is False
-        assert d['checks']['role_authorized'] is False
+        d_viewer = res_inelig.json()['data']
+        assert d_viewer['eligible'] is False
+        assert d_viewer['checks']['role_authorized'] is False
 
         # Field Engineer checking 100_HOURS -> eligible=True
         res_fe = client.get(
@@ -181,15 +192,19 @@ class TestMobileApkApis:
         client, _ = api_key_client
         m1, _ = machines
 
-        res = client.get(f'/api/v1/machine-maintenance/list?machine_id={m1.id}&user_role=FIELD_ENGINEER')
+        res = client.get(f'/api/v1/machine-maintenance/list?machine_id={m1.id}')
         assert res.status_code == 200
         data = res.json()['data']
         assert data['machine']['id'] == m1.id
         assert len(data['categories']) == 3
-        assert len(data['frequency_wise_checklists']) == 2
         freq_codes = [f['frequency_code'] for f in data['frequency_wise_checklists']]
-        assert freq_codes == ['100_HOURS', '250_HOURS']
+        assert freq_codes == ['DAILY', '50_HOURS', '100_HOURS', '250_HOURS', '500_HOURS', '1000_HOURS']
+        assert data['role_assignments'] == []
         assert len(data['safety_guidelines']) == 5
+
+        res_freq = client.get(f'/api/v1/machine-maintenance/list?machine_id={m1.id}&frequency=100_HOURS')
+        assert res_freq.status_code == 200
+        assert [f['frequency_code'] for f in res_freq.json()['data']['frequency_wise_checklists']] == ['100_HOURS']
 
     def test_web_jwt_multipart_submit_via_data_api_and_retrieve_photos(
         self, seeded_masters, users, machines, make_auth_client
