@@ -5,7 +5,7 @@ from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import AccessToken
 
-from .ilance_service import ILanceService
+from .ilance_service import ILanceService, parse_optional_bigint
 from .models import HeroAPIKey, HeroUser
 
 
@@ -46,7 +46,11 @@ class HeroJWTAuthentication(authentication.BaseAuthentication):
         if not user_id:
             raise AuthenticationFailed("Token missing user_id claim.")
 
-        user = HeroUser.objects.select_related('vendor').filter(id=user_id).first()
+        hero_uid = parse_optional_bigint(user_id)
+        if hero_uid is None:
+            raise AuthenticationFailed("Invalid HERO user_id claim in token.")
+
+        user = HeroUser.objects.select_related('vendor').filter(id=hero_uid).first()
         if not user:
             raise AuthenticationFailed("Authenticated HERO user not found.")
         if not user.is_active:

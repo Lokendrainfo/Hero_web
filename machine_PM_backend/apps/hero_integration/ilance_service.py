@@ -151,9 +151,11 @@ class ILanceService:
         if 'hero' in iss:
             return 'HERO'
 
-        # Django SimpleJWT access tokens carry `token_type` and `user_id`
+        # Django SimpleJWT access tokens carry `token_type` and integer `user_id`
         if claims.get('token_type') and claims.get('user_id') is not None:
-            return 'HERO'
+            if str(claims.get('user_id')).strip().isdigit():
+                return 'HERO'
+            return 'ILANCE'
 
         # iLance tokens carry `sub` (often non-integer ObjectId/UUID) + `entId` or HS384/HS512 without `token_type`
         alg = str(header.get('alg') or '').upper()

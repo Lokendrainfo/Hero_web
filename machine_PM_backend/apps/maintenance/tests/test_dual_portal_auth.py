@@ -835,3 +835,29 @@ class TestDualPortalMachineMaintenanceAuth:
             f'/api/v1/machine-maintenance/check?machine_id={m_h.id}&user_id=6a95114cf475d920736bd827&user_source=HERO&frequency=DAILY'
         )
         assert bad_hero_src.status_code == 400
+
+        # JWT carrying token_type + 24-hex user_id is detected as ILANCE, not HERO
+        from apps.hero_integration.ilance_service import ILanceService
+        tok_with_type = _make_ilance_jwt(
+            {
+                'token_type': 'access',
+                'user_id': '6a95114cf475d920736bd827',
+                'role': 'OPERATOR',
+                'iat': now_ts,
+                'exp': now_ts + 3600,
+            }
+        )
+        assert ILanceService.detect_jwt_source(tok_with_type) == 'ILANCE'
+
+        # Web PM history & reports routes handle 24-hex string iLance user_id cleanly
+        uh_res = c_il24.get('/api/v1/pm/history/user/6a95114cf475d920736bd827/')
+        assert uh_res.status_code == 200, uh_res.content
+        assert len(uh_res.json()['data']) == 1
+        assert uh_res.json()['data'][0]['user_id'] == '6a95114cf475d920736bd827'
+
+        rep_res = c_il24.get('/api/v1/pm/reports/?user_id=6a95114cf475d920736bd827')
+        assert rep_res.status_code == 200, rep_res.content
+        by_user = rep_res.json()['data']['by_user']
+        assert len(by_user) == 1
+        assert by_user[0]['user_id'] == '6a95114cf475d920736bd827'
+        assert by_user[0]['user_source'] == 'ILANCE'

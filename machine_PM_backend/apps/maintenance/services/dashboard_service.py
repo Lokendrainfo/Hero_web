@@ -161,8 +161,12 @@ def get_dashboard_data(user, query_params: dict) -> dict:
         .exclude(approval_status=MaintenanceSubmission.APPROVAL_REJECTED)
         .order_by('-submitted_at', '-id')
     )
-    if user_id and str(user_id).isdigit():
-        subs_qs = subs_qs.filter(submitted_by_id=int(user_id))
+    if user_id:
+        uid_str = str(user_id).strip()
+        if uid_str.isdigit():
+            subs_qs = subs_qs.filter(Q(submitted_by_user_id=uid_str) | Q(submitted_by_id=int(uid_str)))
+        else:
+            subs_qs = subs_qs.filter(submitted_by_user_id=uid_str)
     if date_from:
         subs_qs = subs_qs.filter(submission_date__gte=date_from)
     if date_to:
@@ -450,8 +454,12 @@ def get_maintenance_report(user, query_params: dict) -> dict:
     if date_to:
         subs_qs = subs_qs.filter(submission_date__lte=date_to)
     user_id = query_params.get('user_id')
-    if user_id and str(user_id).isdigit():
-        subs_qs = subs_qs.filter(submitted_by_id=int(user_id))
+    if user_id:
+        uid_str = str(user_id).strip()
+        if uid_str.isdigit():
+            subs_qs = subs_qs.filter(Q(submitted_by_user_id=uid_str) | Q(submitted_by_id=int(uid_str)))
+        else:
+            subs_qs = subs_qs.filter(submitted_by_user_id=uid_str)
 
     by_vendor = {}
     by_user = {}
@@ -469,11 +477,13 @@ def get_maintenance_report(user, query_params: dict) -> dict:
         else:
             by_vendor[v_name]["partial"] += 1
 
-        u_key = s.submitted_by_id
+        uid_val = s.effective_user_id
+        u_key = (s.submitted_by_source, uid_val)
         by_user.setdefault(
             u_key,
             {
-                "user_id": s.submitted_by_id,
+                "user_id": uid_val,
+                "user_source": s.submitted_by_source,
                 "user_name": s.submitted_by_name,
                 "role": s.submitted_by_role,
                 "submissions": 0,
