@@ -304,7 +304,7 @@ def build_video_binary_response(video: MaintenanceVideoAttachment, request=None)
     resp['X-Machine-Id'] = str(video.machine_id)
     resp['X-Maintenance-Activity-Id'] = str(video.checklist_item_id)
     response_ts = video.captured_at.isoformat() if video.captured_at else None
-    resp['X-Operator-Id'] = str(video.uploaded_by_id)
+    resp['X-Operator-Id'] = str(video.uploaded_by_user_id or video.uploaded_by_id or '')
     if response_ts:
         resp['X-Capture-Timestamp'] = response_ts
     return resp

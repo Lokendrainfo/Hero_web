@@ -861,3 +861,48 @@ class TestDualPortalMachineMaintenanceAuth:
         assert len(by_user) == 1
         assert by_user[0]['user_id'] == '6a95114cf475d920736bd827'
         assert by_user[0]['user_source'] == 'ILANCE'
+
+        # Photo binary stream returns string iLance X-Operator-Id header
+        pbin = c_il24.get(f'/api/v1/machine-maintenance/photos/{photo_id_24}')
+        assert pbin.status_code == 200
+        assert pbin['X-Operator-Id'] == '6a95114cf475d920736bd827'
+
+        # Client-supplied ID cannot impersonate another user over Bearer iLance auth
+        spoof_post = c_il24.post(
+            '/api/v1/machine-maintenance/data',
+            _daily_payload_for_items(m_il_24.id, cat_item, extra={'user_id': '1025'}, seed_offset=41),
+            format='multipart',
+        )
+        assert spoof_post.status_code == 403
+
+        # Unknown iLance ID rejected cleanly without touching HeroUser integer PK
+        with patch(
+            'apps.hero_integration.ilance_service.ILanceService._get_service_token',
+            return_value='svc_tok',
+        ), patch(
+            'apps.hero_integration.ilance_service.ILanceService._fetch_upstream_user',
+            return_value=(404, None),
+        ):
+            unknown_res = apk.get(
+                f'/api/v1/machine-maintenance/check?machine_id={m_il_24.id}&user_id=00000000000000000000dead&frequency=DAILY'
+            )
+            assert unknown_res.status_code == 404
+
+        # SubmissionListCreateView.post() (/api/v1/pm/submissions/) reuses centralized identity resolver for iLance Bearer
+        m_il_web = HeroMachine.objects.create(
+            vendor=v2,
+            serial_number='SN-24HEX-WEB',
+            machine_chassis_no='CH-24HEX-WEB',
+            code='M-24HEX-WEB',
+            name='Machine 24Hex Web',
+            is_commissioned=True,
+        )
+        web_sub_res = c_il24.post(
+            '/api/v1/pm/submissions/',
+            _daily_payload_for_items(m_il_web.id, cat_item, extra={'capture_source': 'CAMERA'}, seed_offset=42),
+            format='multipart',
+        )
+        assert web_sub_res.status_code == 201, web_sub_res.content
+        assert web_sub_res.json()['data']['user_id'] == '6a95114cf475d920736bd827'
+        assert web_sub_res.json()['data']['user_source'] == 'ILANCE'
+        assert web_sub_res.json()['data']['submitted_by_id'] is None

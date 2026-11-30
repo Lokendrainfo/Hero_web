@@ -9,10 +9,10 @@ from typing import Any
 import jwt
 import requests
 from django.conf import settings
-from rest_framework.exceptions import AuthenticationFailed, NotFound, ValidationError
+from rest_framework.exceptions import AuthenticationFailed, NotFound, PermissionDenied, ValidationError
 
-from .models import HeroVendor, ILanceUser
-from .permissions import get_primary_pm_role, normalize_role_code
+from .models import HeroAPIKey, HeroUser, HeroVendor, ILanceUser
+from .permissions import get_primary_pm_role, is_pm_admin, normalize_role_code
 
 logger = logging.getLogger(__name__)
 
@@ -533,3 +533,164 @@ class ILanceService:
                 'designation': merged.get('designation'),
             },
         )
+
+
+UNTRUSTED_IDENTITY_PAYLOAD_FIELDS = (
+    'submitted_by_id',
+    'submitted_by_user_id',
+    'submitted_by_source',
+    'submitted_by_username',
+    'submitted_by_name',
+    'submitted_by_role',
+    'operator_name',
+    'assigned_operator',
+    'user_role',
+    'role',
+    'vendor_name',
+    'vendor_id',
+)
+
+
+def _resolve_hero_user_by_int_id(raw_id, error_label: str | None = None) -> HeroUser:
+    """Resolves an active HERO user strictly from an integer PK without querying HeroUser for string IDs."""
+    id_str = str(raw_id).strip()
+    if not id_str.isdigit():
+        raise ValidationError({"user_id": "HERO user_id must be a valid positive integer ID."})
+    target_user = HeroUser.objects.select_related('vendor').filter(id=int(id_str)).first()
+    if not target_user:
+        raise NotFound(error_label or f"User with id '{raw_id}' not found in HERO User Master.")
+    if not target_user.is_active:
+        raise ValidationError({"user_id": f"User '{target_user.username}' is inactive."})
+    return target_user
+
+
+def _resolve_user_by_source(uid_str: str, source: str, raw_display_id=None):
+    """Dispatches identity lookup strictly to HERO (`HeroUser`) or iLance (`ILanceService`)."""
+    if source == 'ILANCE':
+        return ILanceService.fetch_ilance_user_by_id(uid_str)
+    return _resolve_hero_user_by_int_id(uid_str, error_label=f"User with id '{raw_display_id or uid_str}' not found in HERO User Master.")
+
+
+def resolve_authenticated_identity(
+    request,
+    raw_user_id=None,
+    raw_user_source=None,
+    allow_admin_delegation: bool = True,
+):
+    """
+    Centralized HERO + iLance identity resolver across mobile and web PM endpoints.
+
+    - Supports integer HERO user IDs (e.g. `1025`) and 24-character hex / string iLance IDs
+      (e.g. `6a95114cf475d920736bd827`).
+    - For Bearer JWT authentication: derives identity and portal source (`HERO` or `ILANCE`)
+      from the verified token context, never queries `HeroUser` for iLance IDs, and rejects
+      conflicting client-supplied `user_id`/`user_source` spoofing attempts.
+    - For X-API-Key authentication: resolves explicitly supplied `(user_id, user_source)`
+      against the appropriate identity provider (inferring `HERO` for digit IDs and `ILANCE`
+      for non-integer string IDs when `user_source` is omitted), while keeping non-admin
+      operator-bound keys locked to their owner.
+    """
+    is_api_key_auth = isinstance(getattr(request, 'auth', None), HeroAPIKey)
+    header_source = request.META.get('HTTP_X_USER_SOURCE') if hasattr(request, 'META') else None
+    supplied_source = raw_user_source if raw_user_source not in (None, '') else header_source
+
+    if not is_api_key_auth:
+        if not request.user or not getattr(request.user, 'is_authenticated', False):
+            raise PermissionDenied("Authentication credentials were not provided.")
+
+        auth_ident = extract_user_identity(request.user)
+        auth_source = auth_ident['user_source']
+
+        if supplied_source not in (None, ''):
+            norm_supplied_src = normalize_user_source(supplied_source)
+            if norm_supplied_src != auth_source and not (allow_admin_delegation and is_pm_admin(request.user)):
+                raise PermissionDenied("Authenticated token source does not match supplied user_source.")
+
+        if raw_user_id not in (None, ''):
+            client_uid_str = validate_user_id_value(raw_user_id)
+            if auth_source == 'ILANCE':
+                ilance_ext_id = str(getattr(request.user, 'external_user_id', '') or auth_ident['user_id']).strip()
+                is_same_user = client_uid_str == ilance_ext_id
+            else:
+                hero_ext_uid = str(getattr(request.user, 'external_user_id', '') or '').strip()
+                is_same_user = (client_uid_str == auth_ident['user_id']) or (
+                    bool(hero_ext_uid) and client_uid_str == hero_ext_uid
+                )
+
+            if not is_same_user:
+                if not (allow_admin_delegation and is_pm_admin(request.user)):
+                    raise PermissionDenied(
+                        "You are not authorized to perform or check maintenance using another operator's identity."
+                    )
+                delegated_source = (
+                    normalize_user_source(supplied_source)
+                    if supplied_source not in (None, '')
+                    else ('HERO' if client_uid_str.isdigit() else 'ILANCE')
+                )
+                return _resolve_user_by_source(client_uid_str, delegated_source, raw_display_id=raw_user_id)
+
+        if auth_source == 'ILANCE':
+            if not getattr(request.user, 'is_active', False):
+                raise PermissionDenied("Authenticated iLance user account is inactive.")
+            return request.user
+
+        live_user = HeroUser.objects.select_related('vendor').filter(id=auth_ident['int_id'], is_active=True).first()
+        if not live_user:
+            raise PermissionDenied("Authenticated operator account is missing or inactive.")
+        return live_user
+
+    key_owner = getattr(request.auth, 'user', None)
+    if key_owner is not None and not is_pm_admin(key_owner):
+        if supplied_source not in (None, '') and normalize_user_source(supplied_source) != 'HERO':
+            raise PermissionDenied("Operator-bound API key cannot authenticate external portal users.")
+        if raw_user_id not in (None, ''):
+            uid_str = validate_user_id_value(raw_user_id)
+            owner_ext_uid = str(getattr(key_owner, 'external_user_id', '') or '').strip()
+            is_owner_match = (uid_str == str(key_owner.id)) or (bool(owner_ext_uid) and uid_str == owner_ext_uid)
+            if not is_owner_match:
+                raise PermissionDenied(
+                    "API key is bound to a specific operator and cannot select another operator identity."
+                )
+        live_owner = HeroUser.objects.select_related('vendor').filter(id=key_owner.id, is_active=True).first()
+        if not live_owner:
+            raise PermissionDenied("API key operator account is missing or inactive.")
+        return live_owner
+
+    uid_str = validate_user_id_value(raw_user_id)
+    target_source = (
+        normalize_user_source(supplied_source)
+        if supplied_source not in (None, '')
+        else ('HERO' if uid_str.isdigit() else 'ILANCE')
+    )
+    return _resolve_user_by_source(uid_str, target_source, raw_display_id=raw_user_id)
+
+
+resolve_target_user = resolve_authenticated_identity
+
+
+def resolve_submission_identity_and_sanitize_payload(
+    request,
+    payload: dict,
+    allow_admin_delegation: bool = False,
+) -> tuple[Any, dict]:
+    """
+    Resolves the submitting HERO or iLance principal and returns `(target_user, sanitized_payload)`
+    with client-spoofable identity fields stripped.
+    """
+    raw_client_uid = payload.get('user_id') if payload.get('user_id') not in (None, '') else payload.get('operator_id')
+    raw_client_src = (
+        payload.get('user_source')
+        or payload.get('source_system')
+        or payload.get('source')
+        or payload.get('portal')
+    )
+    target_user = resolve_authenticated_identity(
+        request,
+        raw_client_uid,
+        raw_user_source=raw_client_src,
+        allow_admin_delegation=allow_admin_delegation,
+    )
+    sanitized = dict(payload)
+    for untrusted_key in UNTRUSTED_IDENTITY_PAYLOAD_FIELDS:
+        sanitized.pop(untrusted_key, None)
+    return target_user, sanitized

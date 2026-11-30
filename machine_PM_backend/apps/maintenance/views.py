@@ -13,6 +13,7 @@ from rest_framework.views import APIView
 
 from apps.common.pagination import StandardPageNumberPagination
 from apps.common.responses import success_response
+from apps.hero_integration.ilance_service import resolve_submission_identity_and_sanitize_payload
 from apps.hero_integration.permissions import (
     IsPMAdmin,
     IsPMReviewer,
@@ -379,26 +380,16 @@ class SubmissionListCreateView(APIView):
         return paginator.get_paginated_response(serializer.data)
 
     def post(self, request):
-        from apps.maintenance.services.mobile_api_service import resolve_target_user
         payload = extract_submission_payload(request)
-        raw_client_uid = payload.get('user_id') if payload.get('user_id') not in (None, '') else payload.get('operator_id')
-        raw_client_src = payload.get('user_source') or payload.get('source_system') or payload.get('source')
-        target_user = resolve_target_user(
+        target_user, sanitized_payload = resolve_submission_identity_and_sanitize_payload(
             request,
-            raw_client_uid,
-            raw_user_source=raw_client_src,
+            payload,
             allow_admin_delegation=False,
         )
-        for untrusted_key in (
-            'submitted_by_id', 'submitted_by_user_id', 'submitted_by_source',
-            'submitted_by_username', 'submitted_by_name', 'submitted_by_role',
-            'operator_name', 'assigned_operator', 'user_role', 'role', 'vendor_name', 'vendor_id',
-        ):
-            payload.pop(untrusted_key, None)
-        payload['_require_explicit_camera'] = True
+        sanitized_payload['_require_explicit_camera'] = True
         submission = create_maintenance_submission(
             user=target_user,
-            payload=payload,
+            payload=sanitized_payload,
             files_map=request.FILES,
             request=request,
         )

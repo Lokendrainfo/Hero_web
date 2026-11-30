@@ -380,7 +380,7 @@ def build_photo_binary_response(photo: MaintenancePhotoAttachment) -> HttpRespon
         response['X-Submission-Id'] = str(photo.submission_id)
     response['X-Machine-Id'] = str(photo.machine_id)
     response['X-Maintenance-Activity-Id'] = str(photo.checklist_item_id)
-    response['X-Operator-Id'] = str(photo.uploaded_by_id)
+    response['X-Operator-Id'] = str(photo.uploaded_by_user_id or photo.uploaded_by_id or '')
     if photo.captured_at:
         response['X-Capture-Timestamp'] = photo.captured_at.isoformat()
     return response
