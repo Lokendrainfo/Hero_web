@@ -1,8 +1,11 @@
 import React, { useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { LucideHistory, LucideMail, LucideSettings, LucideUser } from 'lucide-react';
 import { useAuth } from '../../hooks/useAuth';
 import { authService } from '../../services/authService';
 import { useToast } from '../../context/ToastContext';
 import { PageHeader } from '../../components/common/PageHeader';
+import { EmailSchedulerPage } from '../reports/EmailSchedulerPage';
 
 const Field = ({ label, value }) => (
   <div className="metric-row">
@@ -11,13 +14,29 @@ const Field = ({ label, value }) => (
   </div>
 );
 
-export const Profile = () => {
-  const { user, vendor, roles, vendors, refreshProfile } = useAuth();
+export const Profile = ({ defaultTab = 'profile' }) => {
+  const { user, vendor, roles, vendors, refreshProfile, hasPermission, isAdmin } = useAuth();
   const { showToast } = useToast();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const canManageEmailScheduler = isAdmin || hasPermission('reports.view') || hasPermission('settings.manage');
+  const rawTab = searchParams.get('tab') || defaultTab;
+  const activeTab = (rawTab === 'system' || rawTab === 'email-scheduler') && canManageEmailScheduler
+    ? 'system'
+    : 'profile';
+
+  const selectTab = (tabKey) => {
+    if (tabKey === 'system') {
+      setSearchParams({ tab: 'system' }, { replace: true });
+    } else {
+      setSearchParams({}, { replace: true });
+    }
+  };
 
   const displayName = user?.name || [user?.first_name, user?.last_name].filter(Boolean).join(' ') || user?.username || 'User';
   const vendorName = vendor?.name || user?.vendor_name || (vendors || [])[0]?.name || '—';
@@ -54,9 +73,81 @@ export const Profile = () => {
   return (
     <div className="screen-container">
       <PageHeader
-        title="Profile"
-        subtitle="Account identity, vendor assignment, and password"
+        title={activeTab === 'system' ? 'System Settings' : 'Settings'}
+        subtitle={
+          activeTab === 'system'
+            ? 'Configure automated report email schedules and platform settings'
+            : 'Account identity, vendor assignment, password, and system settings'
+        }
+        actions={
+          activeTab === 'system' ? (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => navigate('/reports/email-history')}
+            >
+              <LucideHistory size={14} /> Email Delivery History
+            </button>
+          ) : null
+        }
       />
+
+      {canManageEmailScheduler && (
+        <div
+          role="tablist"
+          aria-label="Settings sections"
+          style={{
+            display: 'flex',
+            gap: '8px',
+            flexWrap: 'wrap',
+            marginBottom: '16px',
+            borderBottom: '1px solid var(--border)',
+            paddingBottom: '10px',
+          }}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'profile'}
+            className={activeTab === 'profile' ? 'btn-primary' : 'btn-secondary'}
+            onClick={() => selectTab('profile')}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            <LucideUser size={14} /> Profile &amp; Account
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'system'}
+            className={activeTab === 'system' ? 'btn-primary' : 'btn-secondary'}
+            onClick={() => selectTab('system')}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            <LucideSettings size={14} /> System Settings
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: '0.72rem',
+                padding: '1px 7px',
+                borderRadius: '999px',
+                background: activeTab === 'system' ? 'rgba(255,255,255,0.2)' : '#e2e8f0',
+                color: activeTab === 'system' ? '#ffffff' : '#334155',
+              }}
+            >
+              <LucideMail size={11} /> Email Scheduler
+            </span>
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'system' ? (
+        <section className="panel" style={{ padding: '18px 20px' }}>
+          <EmailSchedulerPage embedded />
+        </section>
+      ) : (
+        <>
 
       <div className="split-2">
         <section className="panel">
@@ -156,6 +247,8 @@ export const Profile = () => {
           </div>
         </form>
       </section>
+        </>
+      )}
     </div>
   );
 };

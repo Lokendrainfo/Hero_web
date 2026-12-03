@@ -7,7 +7,7 @@ import {
   LucideDollarSign, LucideFuel, LucideFileText, LucideWrench, LucideAlertOctagon, LucideAlertTriangle,
   LucidePackage, LucideBuilding, LucideUserCheck, LucideShieldCheck, LucideBell, LucideSettings, LucideX, LucideGlobe,
   LucideLayers, LucideTag, LucideLineChart, LucideArrowLeftRight, LucideBookOpen, LucideChevronDown, LucideChevronRight,
-  LucideCompass, LucideNetwork, LucideFileCheck, LucideFileSpreadsheet, LucidePlay, LucideMail, LucideHistory
+  LucideCompass, LucideNetwork, LucideFileCheck, LucideFileSpreadsheet, LucidePlay, LucideHistory
 } from 'lucide-react';
 
 export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) => {
@@ -102,7 +102,6 @@ export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) =
       title: 'Reports',
       items: [
         { label: 'Execution Report', path: '/reports/execution', icon: LucideFileSpreadsheet, perm: 'reports.view' },
-        { label: 'Email Scheduler', path: '/reports/email-scheduler', icon: LucideMail, perm: 'reports.view' },
         { label: 'Email Delivery History', path: '/reports/email-history', icon: LucideHistory, perm: 'reports.view' },
       ]
     },

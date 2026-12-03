@@ -656,3 +656,4 @@ export const PhotoLightbox = ({
     </div>
   );
 };
+

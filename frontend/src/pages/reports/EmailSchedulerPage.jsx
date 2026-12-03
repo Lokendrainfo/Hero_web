@@ -90,7 +90,7 @@ const formatDateTimeIst = (val) => {
   }
 };
 
-export const EmailSchedulerPage = () => {
+export const EmailSchedulerPage = ({ embedded = false }) => {
   const { user: currentUser } = useAuth();
 
   const [stats, setStats] = useState({
@@ -547,11 +547,15 @@ export const EmailSchedulerPage = () => {
   };
 
   return (
-    <div className="screen-container">
-      <PageHeader
-        title="Report Email Scheduler"
-        subtitle="Configure automated multi-report delivery schedules across HERO modules"
-        actions={
+    <div className={embedded ? '' : 'screen-container'}>
+      {embedded ? (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 700, color: '#0f172a' }}>Report Email Scheduler</h2>
+            <p style={{ margin: '2px 0 0', fontSize: '0.84rem', color: 'var(--text-muted)' }}>
+              Configure automated multi-report delivery schedules across HERO modules
+            </p>
+          </div>
           <div style={{ display: 'flex', gap: '8px' }}>
             <button type="button" className="btn-secondary" onClick={loadAll}>
               <LucideRefreshCw size={14} /> Refresh
@@ -560,8 +564,23 @@ export const EmailSchedulerPage = () => {
               <LucidePlus size={14} /> Create Schedule
             </button>
           </div>
-        }
-      />
+        </div>
+      ) : (
+        <PageHeader
+          title="Report Email Scheduler"
+          subtitle="Configure automated multi-report delivery schedules across HERO modules"
+          actions={
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button type="button" className="btn-secondary" onClick={loadAll}>
+                <LucideRefreshCw size={14} /> Refresh
+              </button>
+              <button type="button" className="btn-primary" onClick={openCreateWizard}>
+                <LucidePlus size={14} /> Create Schedule
+              </button>
+            </div>
+          }
+        />
+      )}
 
       {toast && (
         <div

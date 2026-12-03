@@ -24,6 +24,8 @@ const ROUTE_TITLES = {
   '/fuel': 'Fuel Logs',
   '/refuel': 'Refuel',
   '/reports/execution': 'Execution Report',
+  '/reports/email-scheduler': 'Email Scheduler',
+  '/reports/email-history': 'Email Delivery History',
   '/reports': 'Reports',
   '/maintenance': 'Maintenance',
   '/breakdown': 'Breakdowns',
@@ -33,7 +35,7 @@ const ROUTE_TITLES = {
   '/users': 'Users',
   '/roles': 'Roles',
   '/notifications': 'Notifications',
-  '/settings': 'Profile',
+  '/settings': 'Settings',
   '/setup/api': 'External API',
   '/api-docs': 'API Docs'
 };
