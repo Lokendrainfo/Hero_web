@@ -9,6 +9,13 @@ export const formatImageUrl = (url) => {
   return `https://ilync.tech/${url.replace(/^\/+/, '')}`;
 };
 
+const isValidCoord = (lat, lng) => {
+  if (lat == null || lng == null || lat === '' || lng === '') return false;
+  const latN = Number(lat);
+  const lngN = Number(lng);
+  return Number.isFinite(latN) && Number.isFinite(lngN) && latN !== 0 && lngN !== 0;
+};
+
 /**
  * Utility to escape XML special characters
  */
@@ -414,19 +421,19 @@ export const generateWorkDoneKml = ({
 
       if (dps.length > 0) {
         coordsList = dps
-          .filter(dp => !isNaN(dp.lat) && !isNaN(dp.lng) && dp.lat !== 0)
+          .filter(dp => isValidCoord(dp.lat, dp.lng))
           .map(dp => `${Number(dp.lng).toFixed(7)},${Number(dp.lat).toFixed(7)},${Number(dp.altitude || 0).toFixed(1)}`);
       }
 
       // Priority 2: shot.route [[lat, lng], [lat, lng]]
       if (coordsList.length === 0 && Array.isArray(shot.route) && shot.route.length > 0) {
         coordsList = shot.route
-          .filter(pt => Array.isArray(pt) && !isNaN(pt[0]) && !isNaN(pt[1]) && pt[0] !== 0)
+          .filter(pt => Array.isArray(pt) && isValidCoord(pt[0], pt[1]))
           .map(pt => `${Number(pt[1]).toFixed(7)},${Number(pt[0]).toFixed(7)},0`);
       }
 
       // Priority 3: startPit -> endPit
-      if (coordsList.length === 0 && shot.startPit && shot.endPit && shot.startPit.lat && shot.endPit.lat) {
+      if (coordsList.length === 0 && shot.startPit && shot.endPit && isValidCoord(shot.startPit.lat, shot.startPit.lng) && isValidCoord(shot.endPit.lat, shot.endPit.lng)) {
         coordsList = [
           `${Number(shot.startPit.lng).toFixed(7)},${Number(shot.startPit.lat).toFixed(7)},0`,
           `${Number(shot.endPit.lng).toFixed(7)},${Number(shot.endPit.lat).toFixed(7)},0`
@@ -484,7 +491,7 @@ export const generateWorkDoneKml = ({
 `;
 
     pits.forEach((pit, pIdx) => {
-      if (isNaN(pit.lat) || isNaN(pit.lng) || pit.lat === 0) return;
+      if (!isValidCoord(pit.lat, pit.lng)) return;
 
       const pType = String(pit.type || '').toUpperCase();
       let styleId = 'pit_coupling';
@@ -526,7 +533,7 @@ export const generateWorkDoneKml = ({
 `;
 
     depthPoints.forEach((dp, dIdx) => {
-      if (isNaN(dp.lat) || isNaN(dp.lng) || dp.lat === 0) return;
+      if (!isValidCoord(dp.lat, dp.lng)) return;
 
       const dpLabel = dp.depth != null ? `${Number(dp.depth).toFixed(2)}m` : `Pt ${dp.pointNo || dIdx + 1}`;
 
@@ -573,10 +580,12 @@ export const downloadFile = (blobOrString, filename, mimeType = 'application/vnd
   const link = document.createElement('a');
   link.href = url;
   link.setAttribute('download', filename);
+  link.style.display = 'none';
   document.body.appendChild(link);
   link.click();
   link.remove();
-  window.URL.revokeObjectURL(url);
+  // Defer revocation slightly so Edge/Chrome finish reading the object URL for async downloads
+  setTimeout(() => window.URL.revokeObjectURL(url), 1000);
 };
 
 /**

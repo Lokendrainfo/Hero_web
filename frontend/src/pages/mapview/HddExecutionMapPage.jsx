@@ -2185,7 +2185,6 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
   const activeRing = [executionData?.ring, executionData?.ringId, executionData?.ringCode].find(v => v && !isMongoHexId(v)) || '';
 
   const handleExport = async (range = 'current', format = 'kmz') => {
-    setShowExportMenu(false);
     setIsExportingKmz(true);
 
     try {
