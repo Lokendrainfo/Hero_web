@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { LucideHistory, LucideMail, LucideSettings, LucideUser } from 'lucide-react';
 import { useAuth } from '../../hooks/useAuth';
 import { authService } from '../../services/authService';
 import { useToast } from '../../context/ToastContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { EmailSchedulerPage } from '../reports/EmailSchedulerPage';
+import { EmailDeliveryHistoryPage } from '../reports/EmailDeliveryHistoryPage';
 
 const Field = ({ label, value }) => (
   <div className="metric-row">
@@ -17,7 +18,6 @@ const Field = ({ label, value }) => (
 export const Profile = ({ defaultTab = 'profile' }) => {
   const { user, vendor, roles, vendors, refreshProfile, hasPermission, isAdmin } = useAuth();
   const { showToast } = useToast();
-  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -26,13 +26,15 @@ export const Profile = ({ defaultTab = 'profile' }) => {
 
   const canManageEmailScheduler = isAdmin || hasPermission('reports.view') || hasPermission('settings.manage');
   const rawTab = searchParams.get('tab') || defaultTab;
-  const activeTab = (rawTab === 'system' || rawTab === 'email-scheduler') && canManageEmailScheduler
-    ? 'system'
-    : 'profile';
+  const isSystemSection = (rawTab === 'system' || rawTab === 'email-scheduler' || rawTab === 'email-history') && canManageEmailScheduler;
+  const activeTab = isSystemSection ? 'system' : 'profile';
+  const systemSubTab = rawTab === 'email-history' ? 'email-history' : 'email-scheduler';
 
   const selectTab = (tabKey) => {
-    if (tabKey === 'system') {
+    if (tabKey === 'system' || tabKey === 'email-scheduler') {
       setSearchParams({ tab: 'system' }, { replace: true });
+    } else if (tabKey === 'email-history') {
+      setSearchParams({ tab: 'email-history' }, { replace: true });
     } else {
       setSearchParams({}, { replace: true });
     }
@@ -76,19 +78,8 @@ export const Profile = ({ defaultTab = 'profile' }) => {
         title={activeTab === 'system' ? 'System Settings' : 'Settings'}
         subtitle={
           activeTab === 'system'
-            ? 'Configure automated report email schedules and platform settings'
+            ? 'Configure automated report email schedules, delivery logs, and platform settings'
             : 'Account identity, vendor assignment, password, and system settings'
-        }
-        actions={
-          activeTab === 'system' ? (
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => navigate('/reports/email-history')}
-            >
-              <LucideHistory size={14} /> Email Delivery History
-            </button>
-          ) : null
         }
       />
 
@@ -144,7 +135,44 @@ export const Profile = ({ defaultTab = 'profile' }) => {
 
       {activeTab === 'system' ? (
         <section className="panel" style={{ padding: '18px 20px' }}>
-          <EmailSchedulerPage embedded />
+          <div
+            role="tablist"
+            aria-label="System settings modules"
+            style={{
+              display: 'flex',
+              gap: '8px',
+              flexWrap: 'wrap',
+              marginBottom: '16px',
+              paddingBottom: '12px',
+              borderBottom: '1px solid var(--border)',
+            }}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={systemSubTab === 'email-scheduler'}
+              className={systemSubTab === 'email-scheduler' ? 'btn-primary' : 'btn-secondary'}
+              onClick={() => selectTab('email-scheduler')}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            >
+              <LucideMail size={14} /> Email Scheduler
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={systemSubTab === 'email-history'}
+              className={systemSubTab === 'email-history' ? 'btn-primary' : 'btn-secondary'}
+              onClick={() => selectTab('email-history')}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            >
+              <LucideHistory size={14} /> Email Delivery History
+            </button>
+          </div>
+          {systemSubTab === 'email-history' ? (
+            <EmailDeliveryHistoryPage embedded />
+          ) : (
+            <EmailSchedulerPage embedded />
+          )}
         </section>
       ) : (
         <>

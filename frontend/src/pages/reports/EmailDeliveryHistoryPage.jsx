@@ -32,7 +32,7 @@ const formatDateTimeIst = (val) => {
   }
 };
 
-export const EmailDeliveryHistoryPage = () => {
+export const EmailDeliveryHistoryPage = ({ embedded = false }) => {
   const [summary, setSummary] = useState({ total: 0, sent: 0, failed: 0, pending: 0 });
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -100,16 +100,30 @@ export const EmailDeliveryHistoryPage = () => {
   };
 
   return (
-    <div className="screen-container">
-      <PageHeader
-        title="Email Delivery History"
-        subtitle="Audit log of scheduled, manual, and test report email dispatches"
-        actions={
+    <div className={embedded ? '' : 'screen-container'}>
+      {embedded ? (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 700, color: '#0f172a' }}>Email Delivery History</h2>
+            <p style={{ margin: '2px 0 0', fontSize: '0.84rem', color: 'var(--text-muted)' }}>
+              Audit log of scheduled, manual, and test report email dispatches
+            </p>
+          </div>
           <button type="button" className="btn-secondary" onClick={loadHistory}>
             <LucideRefreshCw size={14} /> Refresh
           </button>
-        }
-      />
+        </div>
+      ) : (
+        <PageHeader
+          title="Email Delivery History"
+          subtitle="Audit log of scheduled, manual, and test report email dispatches"
+          actions={
+            <button type="button" className="btn-secondary" onClick={loadHistory}>
+              <LucideRefreshCw size={14} /> Refresh
+            </button>
+          }
+        />
+      )}
 
       {notice && (
         <div
