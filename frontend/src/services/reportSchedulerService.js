@@ -22,4 +22,7 @@ export const reportSchedulerService = {
       responseType: 'blob',
     }),
   getAuditLogs: (params) => api.get('/report-scheduler/audit-logs/', { params }),
+  getSmtpConfig: () => api.get('/report-scheduler/smtp-config/'),
+  saveSmtpConfig: (data) => api.put('/report-scheduler/smtp-config/', data),
+  testSmtpConfig: (data) => api.post('/report-scheduler/smtp-config/test/', data),
 };

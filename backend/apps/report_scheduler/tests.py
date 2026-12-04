@@ -435,3 +435,135 @@ class TestReportEmailSchedulerModule(APITestCase):
 
         # Audit logs recorded
         self.assertTrue(ReportScheduleAuditLog.objects.filter(schedule_id=sched_id, action='RETRY').exists())
+
+    def test_smtp_configuration_crud_encryption_permissions_and_test(self):
+        from apps.report_scheduler.models import SMTPConfiguration
+        from apps.report_scheduler.services.email_service import EmailDeliveryService
+
+        # Non-admin / vendor without settings.manage cannot read or update SMTP settings
+        vendor_client = APIClient()
+        vendor_client.force_authenticate(user=self.vendor_user)
+        viewer_client = APIClient()
+        viewer_client.force_authenticate(user=self.limited_user)
+        self.assertEqual(vendor_client.get('/api/v1/report-scheduler/smtp-config/').status_code, 403)
+        self.assertEqual(viewer_client.put('/api/v1/report-scheduler/smtp-config/', {}, format='json').status_code, 403)
+
+        # Admin GET returns defaults cleanly
+        get_init = self.admin_client.get('/api/v1/report-scheduler/smtp-config/')
+        self.assertEqual(get_init.status_code, 200)
+        self.assertFalse(get_init.json()['data']['config']['is_active'])
+
+        # Validation rejects invalid port / missing host when enabled
+        bad_port = self.admin_client.put(
+            '/api/v1/report-scheduler/smtp-config/',
+            {'is_active': True, 'smtp_host': 'smtp.gmail.com', 'smtp_port': 70000, 'encryption': 'TLS', 'from_email': 'alerts@hero.local'},
+            format='json',
+        )
+        self.assertEqual(bad_port.status_code, 400)
+
+        missing_host = self.admin_client.put(
+            '/api/v1/report-scheduler/smtp-config/',
+            {'is_active': True, 'smtp_host': '', 'smtp_port': 587, 'encryption': 'TLS', 'from_email': 'alerts@hero.local'},
+            format='json',
+        )
+        self.assertEqual(missing_host.status_code, 400)
+
+        # Admin saves valid SMTP config -> password stored encrypted, response masks it
+        save_res = self.admin_client.put(
+            '/api/v1/report-scheduler/smtp-config/',
+            {
+                'name': 'Primary Corporate SMTP',
+                'is_active': True,
+                'smtp_host': 'smtp.gmail.com',
+                'smtp_port': 587,
+                'encryption': 'TLS',
+                'username': 'reports@hero.pramaanu.co.in',
+                'password': 'SuperSecretAppPassword!123',
+                'from_email': 'reports@hero.pramaanu.co.in',
+                'from_name': 'HERO Automated Reports',
+                'reply_to_email': 'support@hero.pramaanu.co.in',
+                'timeout_seconds': 20,
+            },
+            format='json',
+        )
+        self.assertEqual(save_res.status_code, 200, save_res.content)
+        cfg_json = save_res.json()['data']['config']
+        self.assertTrue(cfg_json['is_active'])
+        self.assertTrue(cfg_json['has_password'])
+        self.assertEqual(cfg_json['password_masked'], '••••••••')
+        self.assertNotIn('SuperSecretAppPassword!123', save_res.content.decode('utf-8'))
+
+        db_cfg = SMTPConfiguration.objects.first()
+        self.assertIsNotNone(db_cfg)
+        self.assertTrue(db_cfg.password.startswith('enc::'))
+        self.assertEqual(db_cfg.get_password(), 'SuperSecretAppPassword!123')
+        self.assertTrue(db_cfg.use_tls)
+        self.assertFalse(db_cfg.use_ssl)
+
+        # Re-saving without password preserves encrypted password
+        resave = self.admin_client.put(
+            '/api/v1/report-scheduler/smtp-config/',
+            {
+                'is_active': True,
+                'smtp_host': 'smtp.gmail.com',
+                'smtp_port': 465,
+                'encryption': 'SSL',
+                'username': 'reports@hero.pramaanu.co.in',
+                'password': '',
+                'from_email': 'reports@hero.pramaanu.co.in',
+                'from_name': 'HERO Automated Reports',
+            },
+            format='json',
+        )
+        self.assertEqual(resave.status_code, 200)
+        db_cfg.refresh_from_db()
+        self.assertEqual(db_cfg.get_password(), 'SuperSecretAppPassword!123')
+        self.assertTrue(db_cfg.use_ssl)
+        self.assertFalse(db_cfg.use_tls)
+
+        # Resolve transport from DB SMTP settings cleanly
+        with patch('apps.report_scheduler.services.email_service.get_connection') as mock_get_conn:
+            conn, sender, reply_to, src = EmailDeliveryService.resolve_mail_transport(force_db_smtp=True)
+            self.assertEqual(src, 'DATABASE')
+            self.assertEqual(sender, 'HERO Automated Reports <reports@hero.pramaanu.co.in>')
+            self.assertEqual(reply_to, ['support@hero.pramaanu.co.in'])
+            mock_get_conn.assert_called_once()
+
+        # Test connection + test email delivery endpoint (success & failure)
+        class _FakeSmtpConn:
+            def open(self):
+                return True
+            def send_messages(self, msgs):
+                return len(msgs)
+            def close(self):
+                return None
+
+        with patch('apps.report_scheduler.services.email_service.get_connection', return_value=_FakeSmtpConn()):
+            test_ok = self.admin_client.post(
+                '/api/v1/report-scheduler/smtp-config/test/',
+                {'test_email': 'admin@hero.local'},
+                format='json',
+            )
+        self.assertEqual(test_ok.status_code, 200, test_ok.content)
+        self.assertTrue(test_ok.json()['data']['test_result']['email_sent'])
+        db_cfg.refresh_from_db()
+        self.assertEqual(db_cfg.last_test_status, SMTPConfiguration.TEST_SUCCESS)
+
+        class _FailSmtpConn:
+            def open(self):
+                raise RuntimeError('535 Authentication credentials invalid')
+            def close(self):
+                return None
+
+        with patch('apps.report_scheduler.services.email_service.get_connection', return_value=_FailSmtpConn()):
+            test_fail = self.admin_client.post(
+                '/api/v1/report-scheduler/smtp-config/test/',
+                {'test_email': 'admin@hero.local'},
+                format='json',
+            )
+        self.assertEqual(test_fail.status_code, 400)
+        db_cfg.refresh_from_db()
+        self.assertEqual(db_cfg.last_test_status, SMTPConfiguration.TEST_FAILED)
+        self.assertIn('535', db_cfg.last_test_error)
+        self.assertTrue(ReportScheduleAuditLog.objects.filter(action='SMTP_CONFIG_UPDATED').exists())
+        self.assertTrue(ReportScheduleAuditLog.objects.filter(action='SMTP_CONFIG_TESTED').exists())

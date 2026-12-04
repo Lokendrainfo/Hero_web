@@ -1,6 +1,16 @@
+import base64
+import hashlib
+
+from cryptography.fernet import Fernet, InvalidToken
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 from apps.authentication.models import User
+
+
+def _get_smtp_cipher() -> Fernet:
+    digest = hashlib.sha256(str(settings.SECRET_KEY).encode('utf-8')).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
 
 
 class ReportRegistry(models.Model):
@@ -326,3 +336,84 @@ class ReportScheduleAuditLog(models.Model):
     class Meta:
         db_table = 'hero_report_schedule_audit_log'
         ordering = ['-created_at', '-id']
+
+
+class SMTPConfiguration(models.Model):
+    """Stores platform-wide outgoing SMTP settings with encrypted credentials."""
+
+    ENCRYPTION_TLS = 'TLS'
+    ENCRYPTION_SSL = 'SSL'
+    ENCRYPTION_NONE = 'NONE'
+    ENCRYPTION_CHOICES = (
+        (ENCRYPTION_TLS, 'STARTTLS (Port 587)'),
+        (ENCRYPTION_SSL, 'SSL/TLS (Port 465)'),
+        (ENCRYPTION_NONE, 'None / Unencrypted'),
+    )
+
+    TEST_UNTESTED = 'UNTESTED'
+    TEST_SUCCESS = 'SUCCESS'
+    TEST_FAILED = 'FAILED'
+    TEST_STATUS_CHOICES = (
+        (TEST_UNTESTED, 'Untested'),
+        (TEST_SUCCESS, 'Success'),
+        (TEST_FAILED, 'Failed'),
+    )
+
+    name = models.CharField(max_length=120, default='Primary SMTP')
+    is_active = models.BooleanField(default=True, db_index=True)
+    smtp_host = models.CharField(max_length=255, blank=True, default='')
+    smtp_port = models.PositiveIntegerField(default=587)
+    encryption = models.CharField(max_length=10, choices=ENCRYPTION_CHOICES, default=ENCRYPTION_TLS)
+    use_tls = models.BooleanField(default=True)
+    use_ssl = models.BooleanField(default=False)
+    username = models.CharField(max_length=255, blank=True, default='')
+    password = models.TextField(blank=True, default='')
+    from_email = models.CharField(max_length=255, blank=True, default='noreply@hero.pramaanu.co.in')
+    from_name = models.CharField(max_length=150, blank=True, default='HERO Portal Reports')
+    reply_to_email = models.CharField(max_length=255, blank=True, default='')
+    timeout_seconds = models.PositiveIntegerField(default=15)
+    last_tested_at = models.DateTimeField(null=True, blank=True)
+    last_test_status = models.CharField(max_length=20, choices=TEST_STATUS_CHOICES, default=TEST_UNTESTED)
+    last_test_error = models.TextField(blank=True, default='')
+    updated_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='updated_smtp_configs',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'hero_smtp_configuration'
+        ordering = ['-updated_at', '-id']
+
+    def __str__(self):
+        return f"{self.name} ({self.smtp_host or 'unconfigured'}:{self.smtp_port})"
+
+    def set_password(self, raw_password: str) -> None:
+        raw = raw_password or ''
+        if not raw:
+            self.password = ''
+            return
+        token = _get_smtp_cipher().encrypt(raw.encode('utf-8')).decode('utf-8')
+        self.password = f'enc::{token}'
+
+    def get_password(self) -> str:
+        stored = self.password or ''
+        if not stored:
+            return ''
+        if stored.startswith('enc::'):
+            try:
+                return _get_smtp_cipher().decrypt(stored[5:].encode('utf-8')).decode('utf-8')
+            except (InvalidToken, ValueError):
+                return ''
+        return stored
+
+    def formatted_from_email(self) -> str:
+        addr = (self.from_email or '').strip()
+        if not addr:
+            return getattr(settings, 'DEFAULT_FROM_EMAIL', 'HERO Portal Reports <noreply@hero.pramaanu.co.in>')
+        sender_name = (self.from_name or '').strip()
+        return f'{sender_name} <{addr}>' if sender_name else addr

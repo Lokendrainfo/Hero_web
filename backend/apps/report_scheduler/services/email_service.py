@@ -114,6 +114,133 @@ class EmailDeliveryService:
         return {'subject': subject, 'html_body': html_body, 'text_body': text_body}
 
     @classmethod
+    def resolve_mail_transport(cls, force_db_smtp: bool = False):
+        """
+        Resolves the active Django email connection, formatted sender, reply-to list,
+        and source label (`DATABASE` | `ENVIRONMENT` | `FILE_FALLBACK`).
+        Preserves Django test `locmem` / `dummy` backends unless `force_db_smtp=True`.
+        """
+        from apps.report_scheduler.models import SMTPConfiguration
+
+        backend_path = getattr(settings, 'EMAIL_BACKEND', 'django.core.mail.backends.console.EmailBackend')
+        is_test_mem_backend = ('locmem' in backend_path) or ('dummy' in backend_path)
+
+        cfg = None
+        if force_db_smtp or not is_test_mem_backend:
+            cfg = (
+                SMTPConfiguration.objects.filter(is_active=True)
+                .exclude(smtp_host='')
+                .order_by('-updated_at', '-id')
+                .first()
+            )
+
+        if cfg:
+            conn = get_connection(
+                backend='django.core.mail.backends.smtp.EmailBackend',
+                host=cfg.smtp_host,
+                port=int(cfg.smtp_port or 587),
+                username=cfg.username or '',
+                password=cfg.get_password(),
+                use_tls=bool(cfg.use_tls),
+                use_ssl=bool(cfg.use_ssl),
+                timeout=int(cfg.timeout_seconds or 15),
+                fail_silently=False,
+            )
+            reply_to = [cfg.reply_to_email.strip()] if (cfg.reply_to_email or '').strip() else []
+            return conn, cfg.formatted_from_email(), reply_to, 'DATABASE'
+
+        if 'filebased' in backend_path and getattr(settings, 'EMAIL_FILE_PATH', None):
+            os.makedirs(settings.EMAIL_FILE_PATH, exist_ok=True)
+
+        conn = get_connection(fail_silently=False)
+        from_email = getattr(settings, 'DEFAULT_FROM_EMAIL', 'HERO Portal Reports <noreply@hero.pramaanu.co.in>')
+        source_label = 'ENVIRONMENT' if ('smtp' in backend_path and getattr(settings, 'EMAIL_HOST', '')) else 'FILE_FALLBACK'
+        return conn, from_email, [], source_label
+
+    @classmethod
+    def test_smtp_configuration(
+        cls,
+        smtp_host: str,
+        smtp_port: int,
+        use_tls: bool,
+        use_ssl: bool,
+        username: str = '',
+        password: str = '',
+        from_email: str = '',
+        from_name: str = '',
+        reply_to_email: str = '',
+        timeout_seconds: int = 15,
+        test_email: str = '',
+    ) -> dict:
+        """
+        Tests SMTP handshake/authentication and optionally delivers a verification test message.
+        """
+        conn = get_connection(
+            backend='django.core.mail.backends.smtp.EmailBackend',
+            host=smtp_host,
+            port=int(smtp_port or 587),
+            username=username or '',
+            password=password or '',
+            use_tls=bool(use_tls),
+            use_ssl=bool(use_ssl),
+            timeout=int(timeout_seconds or 15),
+            fail_silently=False,
+        )
+        conn.open()
+        try:
+            recipient = (test_email or '').strip()
+            if recipient:
+                addr = (from_email or '').strip() or getattr(
+                    settings, 'DEFAULT_FROM_EMAIL', 'noreply@hero.pramaanu.co.in'
+                )
+                sender = f"{from_name.strip()} <{addr}>" if (from_name or '').strip() and '<' not in addr else addr
+                reply_to = [reply_to_email.strip()] if (reply_to_email or '').strip() else []
+                msg = EmailMultiAlternatives(
+                    subject='[HERO Portal] SMTP Configuration Test',
+                    body=(
+                        f"This is a verification email confirming SMTP configuration on HERO Portal.\n\n"
+                        f"SMTP Host: {smtp_host}:{smtp_port}\n"
+                        f"Encryption: {'SSL/TLS' if use_ssl else ('STARTTLS' if use_tls else 'None')}\n"
+                    ),
+                    from_email=sender,
+                    to=[recipient],
+                    reply_to=reply_to,
+                    connection=conn,
+                )
+                msg.attach_alternative(
+                    f"""<!DOCTYPE html><html><body style="font-family:sans-serif;padding:24px;background:#f8fafc;">
+                    <div style="max-width:520px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:20px;">
+                      <h3 style="margin:0 0 8px;color:#0F2C59;">HERO Portal SMTP Test Successful</h3>
+                      <p style="color:#334155;font-size:14px;line-height:1.5;">
+                        Your outgoing SMTP mail server is configured and authenticated properly.
+                      </p>
+                      <div style="background:#f1f5f9;padding:12px;border-radius:6px;font-size:13px;color:#475569;">
+                        <strong>Host:</strong> {html.escape(str(smtp_host))}:{int(smtp_port)}<br/>
+                        <strong>Sender:</strong> {html.escape(sender)}
+                      </div>
+                    </div></body></html>""",
+                    'text/html',
+                )
+                msg.send(fail_silently=False)
+                return {
+                    'connected': True,
+                    'email_sent': True,
+                    'recipient': recipient,
+                    'message': f'SMTP connection verified and test email sent to {recipient}.',
+                }
+            return {
+                'connected': True,
+                'email_sent': False,
+                'recipient': '',
+                'message': f'SMTP connection and authentication succeeded for {smtp_host}:{smtp_port}.',
+            }
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    @classmethod
     def send_email(
         cls,
         subject: str,
@@ -124,18 +251,15 @@ class EmailDeliveryService:
         bcc_emails: list[str] | None = None,
         attachments: list | None = None,
     ):
-        backend_path = getattr(settings, 'EMAIL_BACKEND', 'django.core.mail.backends.console.EmailBackend')
-        if 'filebased' in backend_path and getattr(settings, 'EMAIL_FILE_PATH', None):
-            os.makedirs(settings.EMAIL_FILE_PATH, exist_ok=True)
-
-        conn = get_connection(fail_silently=False)
+        conn, from_email, reply_to, _ = cls.resolve_mail_transport()
         msg = EmailMultiAlternatives(
             subject=subject,
             body=text_body,
-            from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'HERO Portal Reports <noreply@hero.pramaanu.co.in>'),
+            from_email=from_email,
             to=to_emails,
             cc=cc_emails or [],
             bcc=bcc_emails or [],
+            reply_to=reply_to,
             connection=conn,
         )
         msg.attach_alternative(html_body, 'text/html')

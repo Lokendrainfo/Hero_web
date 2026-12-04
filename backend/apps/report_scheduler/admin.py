@@ -7,6 +7,7 @@ from .models import (
     EmailScheduleReport,
     ReportRegistry,
     ReportScheduleAuditLog,
+    SMTPConfiguration,
 )
 
 admin.site.register(ReportRegistry)
@@ -16,3 +17,4 @@ admin.site.register(EmailScheduleRecipient)
 admin.site.register(EmailDeliveryHistory)
 admin.site.register(EmailDeliveryAttachment)
 admin.site.register(ReportScheduleAuditLog)
+admin.site.register(SMTPConfiguration)

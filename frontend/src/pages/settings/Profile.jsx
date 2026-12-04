@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { LucideHistory, LucideMail, LucideSettings, LucideUser } from 'lucide-react';
+import { LucideHistory, LucideMail, LucideServer, LucideSettings, LucideUser } from 'lucide-react';
 import { useAuth } from '../../hooks/useAuth';
 import { authService } from '../../services/authService';
 import { useToast } from '../../context/ToastContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { EmailSchedulerPage } from '../reports/EmailSchedulerPage';
 import { EmailDeliveryHistoryPage } from '../reports/EmailDeliveryHistoryPage';
+import { SmtpConfigPanel } from './SmtpConfigPanel';
 
 const Field = ({ label, value }) => (
   <div className="metric-row">
@@ -25,16 +26,24 @@ export const Profile = ({ defaultTab = 'profile' }) => {
   const [saving, setSaving] = useState(false);
 
   const canManageEmailScheduler = isAdmin || hasPermission('reports.view') || hasPermission('settings.manage');
+  const canViewSmtpConfig = isAdmin || hasPermission('settings.manage') || hasPermission('settings.view');
+  const canAccessSystemTab = canManageEmailScheduler || canViewSmtpConfig;
   const rawTab = searchParams.get('tab') || defaultTab;
-  const isSystemSection = (rawTab === 'system' || rawTab === 'email-scheduler' || rawTab === 'email-history') && canManageEmailScheduler;
+  const isSystemSection = (rawTab === 'system' || rawTab === 'email-scheduler' || rawTab === 'email-history' || rawTab === 'smtp') && canAccessSystemTab;
   const activeTab = isSystemSection ? 'system' : 'profile';
-  const systemSubTab = rawTab === 'email-history' ? 'email-history' : 'email-scheduler';
+  const systemSubTab = rawTab === 'smtp' && canViewSmtpConfig
+    ? 'smtp'
+    : (rawTab === 'email-history' && canManageEmailScheduler
+      ? 'email-history'
+      : (canManageEmailScheduler ? 'email-scheduler' : 'smtp'));
 
   const selectTab = (tabKey) => {
     if (tabKey === 'system' || tabKey === 'email-scheduler') {
       setSearchParams({ tab: 'system' }, { replace: true });
     } else if (tabKey === 'email-history') {
       setSearchParams({ tab: 'email-history' }, { replace: true });
+    } else if (tabKey === 'smtp') {
+      setSearchParams({ tab: 'smtp' }, { replace: true });
     } else {
       setSearchParams({}, { replace: true });
     }
@@ -83,7 +92,7 @@ export const Profile = ({ defaultTab = 'profile' }) => {
         }
       />
 
-      {canManageEmailScheduler && (
+      {canAccessSystemTab && (
         <div
           role="tablist"
           aria-label="Settings sections"
@@ -127,7 +136,7 @@ export const Profile = ({ defaultTab = 'profile' }) => {
                 color: activeTab === 'system' ? '#ffffff' : '#334155',
               }}
             >
-              <LucideMail size={11} /> Email Scheduler
+              <LucideMail size={11} /> Email &amp; SMTP
             </span>
           </button>
         </div>
@@ -147,28 +156,46 @@ export const Profile = ({ defaultTab = 'profile' }) => {
               borderBottom: '1px solid var(--border)',
             }}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={systemSubTab === 'email-scheduler'}
-              className={systemSubTab === 'email-scheduler' ? 'btn-primary' : 'btn-secondary'}
-              onClick={() => selectTab('email-scheduler')}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-            >
-              <LucideMail size={14} /> Email Scheduler
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={systemSubTab === 'email-history'}
-              className={systemSubTab === 'email-history' ? 'btn-primary' : 'btn-secondary'}
-              onClick={() => selectTab('email-history')}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-            >
-              <LucideHistory size={14} /> Email Delivery History
-            </button>
+            {canManageEmailScheduler && (
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={systemSubTab === 'email-scheduler'}
+                  className={systemSubTab === 'email-scheduler' ? 'btn-primary' : 'btn-secondary'}
+                  onClick={() => selectTab('email-scheduler')}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                >
+                  <LucideMail size={14} /> Email Scheduler
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={systemSubTab === 'email-history'}
+                  className={systemSubTab === 'email-history' ? 'btn-primary' : 'btn-secondary'}
+                  onClick={() => selectTab('email-history')}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                >
+                  <LucideHistory size={14} /> Email Delivery History
+                </button>
+              </>
+            )}
+            {canViewSmtpConfig && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={systemSubTab === 'smtp'}
+                className={systemSubTab === 'smtp' ? 'btn-primary' : 'btn-secondary'}
+                onClick={() => selectTab('smtp')}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+              >
+                <LucideServer size={14} /> SMTP Configuration
+              </button>
+            )}
           </div>
-          {systemSubTab === 'email-history' ? (
+          {systemSubTab === 'smtp' && canViewSmtpConfig ? (
+            <SmtpConfigPanel />
+          ) : systemSubTab === 'email-history' ? (
             <EmailDeliveryHistoryPage embedded />
           ) : (
             <EmailSchedulerPage embedded />

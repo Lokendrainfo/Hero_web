@@ -7,6 +7,7 @@ from apps.report_scheduler.models import (
     EmailScheduleReport,
     ReportRegistry,
     ReportScheduleAuditLog,
+    SMTPConfiguration,
 )
 
 
@@ -208,4 +209,51 @@ class ReportScheduleAuditLogSerializer(serializers.ModelSerializer):
         u = obj.actor
         if not u:
             return 'System'
+        return u.get_full_name() or u.username
+
+
+class SMTPConfigurationSerializer(serializers.ModelSerializer):
+    has_password = serializers.SerializerMethodField()
+    password_masked = serializers.SerializerMethodField()
+    updated_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SMTPConfiguration
+        fields = [
+            'id',
+            'name',
+            'is_active',
+            'smtp_host',
+            'smtp_port',
+            'encryption',
+            'use_tls',
+            'use_ssl',
+            'username',
+            'has_password',
+            'password_masked',
+            'from_email',
+            'from_name',
+            'reply_to_email',
+            'timeout_seconds',
+            'last_tested_at',
+            'last_test_status',
+            'last_test_error',
+            'updated_by',
+            'updated_by_name',
+            'created_at',
+            'updated_at',
+        ]
+
+    def get_has_password(self, obj):
+        return bool(obj.password)
+
+    def get_password_masked(self, obj):
+        return '••••••••' if obj.password else ''
+
+    def get_updated_by_name(self, obj):
+        u = obj.updated_by
+        if not u:
+            return 'System'
+        if hasattr(u, 'get_display_name'):
+            return u.get_display_name()
         return u.get_full_name() or u.username

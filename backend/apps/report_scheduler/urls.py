@@ -9,11 +9,15 @@ from .views import (
     EmailScheduleListCreateView,
     EmailSchedulePreviewView,
     ReportRegistryListView,
+    SMTPConfigurationTestView,
+    SMTPConfigurationView,
     ScheduleAuditLogListView,
 )
 
 urlpatterns = [
     path('registry/', ReportRegistryListView.as_view(), name='report_scheduler_registry'),
+    path('smtp-config/', SMTPConfigurationView.as_view(), name='report_scheduler_smtp_config'),
+    path('smtp-config/test/', SMTPConfigurationTestView.as_view(), name='report_scheduler_smtp_config_test'),
     path('schedules/', EmailScheduleListCreateView.as_view(), name='report_scheduler_schedules'),
     path('schedules/preview/', EmailSchedulePreviewView.as_view(), name='report_scheduler_preview'),
     path('schedules/<int:schedule_id>/', EmailScheduleDetailView.as_view(), name='report_scheduler_schedule_detail'),
