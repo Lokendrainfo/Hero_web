@@ -21,6 +21,13 @@ import {
   TrendingDown
 } from 'lucide-react';
 
+const EXCLUDED_EXECUTION_PARTNERS = new Set(['TEST PARTNER']);
+
+const isExcludedExecutionPartner = (name) => {
+  if (!name) return false;
+  return EXCLUDED_EXECUTION_PARTNERS.has(String(name).trim().toUpperCase());
+};
+
 export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
   // Filter states
   const [startDate, setStartDate] = useState('');
@@ -88,16 +95,37 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
       const res = await reportService.getHddShotReport(params);
       const data = res?.data || res;
       if (data) {
+        const cleanFilterOpts = data.filter_options || { machines: [], vendors: [], circles: [], districts: [], blocks: [] };
+        const cleanDms = data.daily_machine_summary
+          ? {
+              ...data.daily_machine_summary,
+              rows: Array.isArray(data.daily_machine_summary.rows)
+                ? data.daily_machine_summary.rows.filter(r => !isExcludedExecutionPartner(r?.vendor_name || r?.partner))
+                : []
+            }
+          : null;
+        const cleanExec = data.execution_summary
+          ? {
+              ...data.execution_summary,
+              rows: Array.isArray(data.execution_summary.rows)
+                ? data.execution_summary.rows.filter(r => !isExcludedExecutionPartner(r?.partner || r?.vendor_name))
+                : []
+            }
+          : null;
         setReportData({
-          results: Array.isArray(data.results) ? data.results : [],
-          today_records: Array.isArray(data.today_records) ? data.today_records : [],
+          results: Array.isArray(data.results) ? data.results.filter(r => !isExcludedExecutionPartner(r?.vendor_name)) : [],
+          today_records: Array.isArray(data.today_records) ? data.today_records.filter(r => !isExcludedExecutionPartner(r?.vendor_name)) : [],
           effective_today: data.effective_today || '',
-          daily_summary: Array.isArray(data.daily_summary) ? data.daily_summary : [],
-          daily_machine_summary: data.daily_machine_summary || null,
+          daily_summary: Array.isArray(data.daily_summary) ? data.daily_summary.filter(r => !isExcludedExecutionPartner(r?.vendor_name)) : [],
+          daily_machine_summary: cleanDms,
           pagination: data.pagination || { page: 1, page_size: pageSize, total_records: 0, total_pages: 1 },
           summary: data.summary || { total_shots: 0, total_meters: 0, total_machines: 0, today_shots_count: 0, today_meters: 0, date_range: {} },
-          filter_options: data.filter_options || { machines: [], vendors: [], circles: [], districts: [], blocks: [] },
-          execution_summary: data.execution_summary || null,
+          filter_options: {
+            ...cleanFilterOpts,
+            vendors: Array.isArray(cleanFilterOpts.vendors) ? cleanFilterOpts.vendors.filter(v => !isExcludedExecutionPartner(v?.name)) : [],
+            machines: Array.isArray(cleanFilterOpts.machines) ? cleanFilterOpts.machines.filter(m => !isExcludedExecutionPartner(m?.vendor_name)) : []
+          },
+          execution_summary: cleanExec,
           selected_report_date: data.selected_report_date || ''
         });
       }

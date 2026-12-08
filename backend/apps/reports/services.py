@@ -19,8 +19,40 @@ from apps.machines.hdd_shots import (
 
 logger = logging.getLogger(__name__)
 
-CACHE_KEY_SHOTS = "hero_reports_hdd_shots_dataset_v14"
+CACHE_KEY_SHOTS = "hero_reports_hdd_shots_dataset_v15"
 CACHE_TTL_SHOTS = 180  # 3 minutes cache for super-fast retrieval
+
+EXCLUDED_EXECUTION_PARTNERS = frozenset({'TEST PARTNER'})
+
+
+def is_excluded_execution_partner(partner_name) -> bool:
+    """Returns True when partner/vendor name matches an excluded test partner (case-insensitive exact match)."""
+    if not partner_name:
+        return False
+    return str(partner_name).strip().upper() in EXCLUDED_EXECUTION_PARTNERS
+
+
+def _get_excluded_partner_vendor_ids() -> set[str]:
+    """Collects DB Vendor PKs and external IDs whose exact name is TEST PARTNER."""
+    excluded_ids = set()
+    try:
+        for v_id, v_ext, v_name in Vendor.objects.values_list('id', 'external_vendor_id', 'name'):
+            if is_excluded_execution_partner(v_name):
+                if v_id is not None:
+                    excluded_ids.add(str(v_id).strip().lower())
+                if v_ext:
+                    excluded_ids.add(str(v_ext).strip().lower())
+    except Exception:
+        pass
+    return excluded_ids
+
+
+def _is_excluded_execution_record(vendor_name=None, vendor_id=None, excluded_vendor_ids=None) -> bool:
+    if is_excluded_execution_partner(vendor_name):
+        return True
+    if vendor_id not in (None, '') and excluded_vendor_ids:
+        return str(vendor_id).strip().lower() in excluded_vendor_ids
+    return False
 
 
 def format_time_display(time_val):
@@ -241,10 +273,13 @@ def compute_execution_report_summary(all_matching_shots, machines_catalog, selec
     cw_elapsed = bounds['current_week']['elapsed_days']
     week_days = bounds['week_days']
 
-    # Filter to eligible production shots (verified HDD shots with valid meters)
+    excluded_vendor_ids = _get_excluded_partner_vendor_ids()
+
+    # Filter to eligible production shots (verified HDD shots with valid meters), excluding test partners
     completed_shots = [
         s for s in all_matching_shots
         if float(s.get('shot_meters') or 0) > 0
+        and not _is_excluded_execution_record(s.get('vendor_name'), s.get('vendor_id'), excluded_vendor_ids)
     ]
     m_shots_map = defaultdict(list)
     chassis_partners_with_shots = defaultdict(set)
@@ -254,6 +289,8 @@ def compute_execution_report_summary(all_matching_shots, machines_catalog, selec
             p_name = 'Hero'
         else:
             p_name = raw_p
+        if is_excluded_execution_partner(p_name):
+            continue
         key = (s['chassis_number'], p_name)
         m_shots_map[key].append(s)
         chassis_partners_with_shots[s['chassis_number']].add(p_name)
@@ -266,6 +303,8 @@ def compute_execution_report_summary(all_matching_shots, machines_catalog, selec
             p_name = 'Hero'
         else:
             p_name = raw_p
+        if _is_excluded_execution_record(p_name, m.get('vendor_id'), excluded_vendor_ids):
+            continue
 
         # If this machine has actual completed shots under specific partner(s), do not add a separate 0-shot row
         # unless this partner is one of the partners with shots
@@ -287,6 +326,8 @@ def compute_execution_report_summary(all_matching_shots, machines_catalog, selec
             p_name = 'Hero'
         else:
             p_name = raw_p
+        if _is_excluded_execution_record(p_name, s.get('vendor_id'), excluded_vendor_ids):
+            continue
         key = (c_num, p_name)
         if key not in m_info_map:
             m_info_map[key] = {
@@ -803,11 +844,15 @@ def compute_daily_machine_summary_report(
     if not target_date or not target_date.replace('-', '').isdigit():
         target_date = date.today().strftime('%Y-%m-%d')
 
-    # Collect shots by machine on target_date and all historical dates
+    excluded_vendor_ids = _get_excluded_partner_vendor_ids()
+
+    # Collect shots by machine on target_date and all historical dates (excluding TEST PARTNER)
     shots_by_machine = defaultdict(list)
     machine_historical_shots = defaultdict(list)
     available_dates = set()
     for s in all_matching_shots:
+        if _is_excluded_execution_record(s.get('vendor_name'), s.get('vendor_id'), excluded_vendor_ids):
+            continue
         s_d = s.get('date')
         if s_d:
             available_dates.add(s_d)
@@ -830,6 +875,8 @@ def compute_daily_machine_summary_report(
     try:
         from apps.machines.models import Machine
         for m in Machine.objects.all().select_related('vendor'):
+            if m.vendor and _is_excluded_execution_record(m.vendor.name, m.vendor_id, excluded_vendor_ids):
+                continue
             c = str(m.machine_chassis_no or m.serial_number or '').strip()
             if not c:
                 continue
@@ -852,6 +899,8 @@ def compute_daily_machine_summary_report(
 
     # Overlay with machines_catalog (authoritative runtime & telemetry info)
     for m in (machines_catalog or []):
+        if _is_excluded_execution_record(m.get('vendor_name'), m.get('vendor_id'), excluded_vendor_ids):
+            continue
         c = str(m.get('chassis_number') or '').strip()
         if not c:
             continue
@@ -1108,6 +1157,7 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
             return cached
 
     # 1. Fetch live partner & machine assignments directly from iLync (Zero DB query)
+    excluded_vendor_ids = _get_excluded_partner_vendor_ids()
     ilync_machines_map = get_live_ilync_machine_vendor_map()
 
     # 2. Fetch tasks with telemetry across all vendors
@@ -1119,19 +1169,31 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
 
         # Check if user has specific vendor permissions
         allowed_v_ids = get_user_vendor_ids(user) if user and user.is_authenticated else None
+        has_explicit_vendor_scope = bool(allowed_v_ids)
         target_ext_vids = []
         if allowed_v_ids:
             for v_db_id in allowed_v_ids:
                 v_obj = Vendor.objects.filter(id=v_db_id).first()
-                if v_obj and v_obj.external_vendor_id:
+                if not v_obj:
+                    continue
+                if _is_excluded_execution_record(v_obj.name, v_obj.external_vendor_id or v_obj.id, excluded_vendor_ids):
+                    if v_obj.external_vendor_id:
+                        excluded_vendor_ids.add(str(v_obj.external_vendor_id).strip().lower())
+                    continue
+                if v_obj.external_vendor_id:
                     target_ext_vids.append(v_obj.external_vendor_id)
 
-        if not target_ext_vids:
+        if not target_ext_vids and not has_explicit_vendor_scope:
             # Full fleet execution report: query across all live vendors
             v_res = client.get_vendors(page=0, size=100)
             v_list = v_res.get('data', []) if isinstance(v_res, dict) else []
             for v in v_list:
                 vid = v.get('id')
+                vname = v.get('name') or v.get('vendorName') or ''
+                if _is_excluded_execution_record(vname, vid, excluded_vendor_ids):
+                    if vid:
+                        excluded_vendor_ids.add(str(vid).strip().lower())
+                    continue
                 if vid:
                     target_ext_vids.append(vid)
 
@@ -1143,7 +1205,7 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                 return []
 
         with ThreadPoolExecutor(max_workers=min(15, max(1, len(target_ext_vids)))) as ex:
-            task_lists = list(ex.map(fetch_vendor_tasks, set(target_ext_vids)))
+            task_lists = list(ex.map(fetch_vendor_tasks, set(target_ext_vids))) if target_ext_vids else []
 
         all_unique_tasks = {}
         for t_items in task_lists:
@@ -1154,7 +1216,7 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                         if tid and tid not in all_unique_tasks:
                             all_unique_tasks[tid] = item
 
-        if not all_unique_tasks:
+        if not all_unique_tasks and not (has_explicit_vendor_scope and not target_ext_vids):
             # Fallback to get_user_authorized_tasks (e.g. for testing environments or mocks)
             scoped = get_user_authorized_tasks(
                 user=user,
@@ -1263,6 +1325,8 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                 vendor_name = 'Hero'
 
         vendor_id = mach.get('vendorId') or t.get('vendorId') or ilync_info.get('vendor_id') or None
+        if _is_excluded_execution_record(vendor_name, vendor_id, excluded_vendor_ids):
+            continue
 
         # Track machines & vendors for filter dropdowns
         if canonical_chassis not in unique_machines:
@@ -1547,6 +1611,8 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
     try:
         from apps.machines.models import Machine
         for m in Machine.objects.all().select_related('vendor'):
+            if m.vendor and _is_excluded_execution_record(m.vendor.name, m.vendor_id, excluded_vendor_ids):
+                continue
             c = str(m.machine_chassis_no or m.serial_number or '').strip()
             if not c or c in unique_machines:
                 continue
@@ -1608,8 +1674,12 @@ def get_hdd_shot_report_data(
     and paginates individual shot records.
     """
     # 1. Get dataset
+    excluded_vendor_ids = _get_excluded_partner_vendor_ids()
     dataset = build_all_hdd_shot_records(force_refresh=force_refresh)
-    shots = dataset['shots']
+    shots = [
+        s for s in dataset.get('shots', [])
+        if not _is_excluded_execution_record(s.get('vendor_name'), s.get('vendor_id'), excluded_vendor_ids)
+    ]
 
     today_str = datetime.now().strftime('%Y-%m-%d')
     # Determine effective today from active fleet records (authoritative latest production date)
@@ -1912,8 +1982,24 @@ def get_hdd_shot_report_data(
         paginated_records = filtered
 
     sel_report_date = (norm_end or norm_start or effective_today)
+    raw_filter_options = dataset.get('filter_options') or {}
+    clean_machines = [
+        m for m in raw_filter_options.get('machines', [])
+        if not _is_excluded_execution_record(m.get('vendor_name'), m.get('vendor_id'), excluded_vendor_ids)
+    ]
+    clean_vendors = [
+        v for v in raw_filter_options.get('vendors', [])
+        if not _is_excluded_execution_record(v.get('name'), v.get('id'), excluded_vendor_ids)
+    ]
+    clean_filter_options = {
+        'machines': clean_machines,
+        'vendors': clean_vendors,
+        'circles': sorted(list({s['circle'] for s in shots if s.get('circle')})),
+        'districts': sorted(list({s['district'] for s in shots if s.get('district')})),
+        'blocks': sorted(list({s['block'] for s in shots if s.get('block')})),
+    }
     scoped_machines = [
-        m for m in dataset['filter_options']['machines']
+        m for m in clean_machines
         if (not chassis_query or chassis_query in str(m.get('chassis_number') or '').lower())
         and (not machine_query or machine_query in str(m.get('machine_id') or '').lower() or machine_query in str(m.get('machine_name') or '').lower())
         and (not vendor_query or vendor_query in str(m.get('vendor_id') or '').lower() or vendor_query in str(m.get('vendor_name') or '').lower())
@@ -1985,7 +2071,7 @@ def get_hdd_shot_report_data(
         },
         'daily_summary': daily_machine_summary['rows'],
         'daily_machine_summary': daily_machine_summary,
-        'filter_options': dataset['filter_options'],
+        'filter_options': clean_filter_options,
         'execution_summary': compute_execution_report_summary(
             all_matching_shots=all_matching_non_date,
             machines_catalog=scoped_machines,

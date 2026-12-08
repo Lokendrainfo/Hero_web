@@ -749,5 +749,293 @@ class HddShotReportTests(TestCase):
         self.assertEqual(summary['total_machines'], len(summary['rows']))
 
 
+class TestPartnerExclusionTests(TestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.view = HddShotReportView.as_view()
+
+    def _mock_dataset(self):
+        return {
+            'shots': [
+                {
+                    'date': '2026-12-06',
+                    'circle': 'RAJASTHAN',
+                    'district': 'JAIPUR',
+                    'block': 'VALID BLOCK',
+                    'machine_id': 'MAC-1001',
+                    'machine_pk': None,
+                    'machine_name': 'A600 HDD (1001)',
+                    'chassis_number': 'VALID-CH-1001',
+                    'vendor_id': 'ext-valid-1',
+                    'vendor_name': 'VALID PARTNER',
+                    'task_id': 't-valid-1',
+                    'shot_id': 's-valid-1',
+                    'shot_number': '1',
+                    'shot_serial': 1,
+                    'start_time': '09:00',
+                    'end_time': '10:00',
+                    'start_time_raw': '09:00:00',
+                    'shot_meters': 125.0,
+                    'daily_total_meters': 125.0,
+                    'daily_shot_count': 1,
+                    'status': 'COMPLETED',
+                    'pit': 'P1',
+                    'remark': '',
+                },
+                {
+                    'date': '2026-12-06',
+                    'circle': 'RAJASTHAN',
+                    'district': 'JAIPUR',
+                    'block': 'TEST BLOCK',
+                    'machine_id': 'MAC-9991',
+                    'machine_pk': None,
+                    'machine_name': 'A600 HDD (9991)',
+                    'chassis_number': 'TEST-CH-9991',
+                    'vendor_id': 'ext-test-1',
+                    'vendor_name': 'TEST PARTNER',
+                    'task_id': 't-test-1',
+                    'shot_id': 's-test-1',
+                    'shot_number': '1',
+                    'shot_serial': 1,
+                    'start_time': '10:00',
+                    'end_time': '11:00',
+                    'start_time_raw': '10:00:00',
+                    'shot_meters': 500.0,
+                    'daily_total_meters': 500.0,
+                    'daily_shot_count': 1,
+                    'status': 'COMPLETED',
+                    'pit': 'P2',
+                    'remark': '',
+                },
+                {
+                    'date': '2026-12-06',
+                    'circle': 'RAJASTHAN',
+                    'district': 'JAIPUR',
+                    'block': 'TEST BLOCK',
+                    'machine_id': 'MAC-9992',
+                    'machine_pk': None,
+                    'machine_name': 'A600 HDD (9992)',
+                    'chassis_number': 'TEST-CH-9992',
+                    'vendor_id': 'ext-test-2',
+                    'vendor_name': 'Test Partner',
+                    'task_id': 't-test-2',
+                    'shot_id': 's-test-2',
+                    'shot_number': '1',
+                    'shot_serial': 1,
+                    'start_time': '11:00',
+                    'end_time': '12:00',
+                    'start_time_raw': '11:00:00',
+                    'shot_meters': 300.0,
+                    'daily_total_meters': 300.0,
+                    'daily_shot_count': 1,
+                    'status': 'WIP',
+                    'pit': 'P3',
+                    'remark': '',
+                },
+            ],
+            'daily_summary': [],
+            'filter_options': {
+                'machines': [
+                    {
+                        'chassis_number': 'VALID-CH-1001',
+                        'machine_id': 'MAC-1001',
+                        'machine_pk': None,
+                        'machine_name': 'A600 HDD (1001)',
+                        'vendor_id': 'ext-valid-1',
+                        'vendor_name': 'VALID PARTNER',
+                        'circle': 'RAJASTHAN',
+                        'district': 'JAIPUR',
+                        'block': 'VALID BLOCK',
+                    },
+                    {
+                        'chassis_number': 'TEST-CH-9991',
+                        'machine_id': 'MAC-9991',
+                        'machine_pk': None,
+                        'machine_name': 'A600 HDD (9991)',
+                        'vendor_id': 'ext-test-1',
+                        'vendor_name': 'TEST PARTNER',
+                        'circle': 'RAJASTHAN',
+                        'district': 'JAIPUR',
+                        'block': 'TEST BLOCK',
+                    },
+                ],
+                'vendors': [
+                    {'id': 'ext-valid-1', 'name': 'VALID PARTNER'},
+                    {'id': 'ext-test-1', 'name': 'TEST PARTNER'},
+                    {'id': 'ext-test-2', 'name': 'Test Partner'},
+                ],
+                'circles': ['RAJASTHAN'],
+                'districts': ['JAIPUR'],
+                'blocks': ['TEST BLOCK', 'VALID BLOCK'],
+            },
+            'overall_summary': {'total_shots': 3, 'total_meters': 925.0, 'total_machines': 2, 'date_range': {'start': '2026-12-06', 'end': '2026-12-06'}},
+        }
+
+    def test_execution_report_api_and_excel_exclude_test_partner(self):
+        from unittest.mock import patch
+        mock_ds = self._mock_dataset()
+
+        with patch('apps.reports.services.build_all_hdd_shot_records', return_value=mock_ds):
+            # 1. JSON API endpoint check
+            req = self.factory.get('/api/v1/reports/hdd-shots/?page=1&page_size=25')
+            res = self.view(req)
+            self.assertEqual(res.status_code, 200)
+            data = res.data['data']
+
+            self.assertEqual(data['pagination']['total_records'], 1)
+            self.assertEqual(len(data['results']), 1)
+            self.assertEqual(data['results'][0]['vendor_name'], 'VALID PARTNER')
+            self.assertEqual(data['summary']['total_meters'], 125.0)
+            self.assertEqual(data['summary']['total_shots'], 1)
+            self.assertEqual(data['summary']['total_machines'], 1)
+
+            vendor_names = [v['name'] for v in data['filter_options']['vendors']]
+            self.assertEqual(vendor_names, ['VALID PARTNER'])
+            self.assertNotIn('TEST BLOCK', data['filter_options']['blocks'])
+            self.assertEqual(data['filter_options']['blocks'], ['VALID BLOCK'])
+
+            exec_partners = [r['partner'] for r in data['execution_summary']['rows']]
+            self.assertEqual(exec_partners, ['VALID PARTNER'])
+            self.assertEqual(data['execution_summary']['totals']['ptd_total'], 125.0)
+            self.assertEqual(data['execution_summary']['totals']['total_rows'], 1)
+
+            dms_vendors = [r['vendor_name'] for r in data['daily_machine_summary']['rows']]
+            self.assertEqual(dms_vendors, ['VALID PARTNER'])
+            self.assertEqual(data['daily_machine_summary']['total_ftd_meters'], 125.0)
+
+            # 2. Excel export check
+            req_xl = self.factory.get('/api/v1/reports/hdd-shots/?export=excel')
+            res_xl = self.view(req_xl)
+            self.assertEqual(res_xl.status_code, 200)
+            wb = openpyxl.load_workbook(io.BytesIO(res_xl.content))
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                for row in ws.iter_rows(values_only=True):
+                    row_text = ' '.join(str(cell) for cell in row if cell is not None).upper()
+                    self.assertNotIn('TEST PARTNER', row_text)
+                    self.assertNotIn('TEST BLOCK', row_text)
+
+    def test_valid_partner_in_test_block_is_not_excluded_by_block_name_alone(self):
+        from unittest.mock import patch
+        mock_ds = self._mock_dataset()
+        mock_ds['shots'].append({
+            'date': '2026-12-06',
+            'circle': 'RAJASTHAN',
+            'district': 'JAIPUR',
+            'block': 'TEST BLOCK',
+            'machine_id': 'MAC-1002',
+            'machine_pk': None,
+            'machine_name': 'A600 HDD (1002)',
+            'chassis_number': 'VALID-CH-1002',
+            'vendor_id': 'ext-valid-1',
+            'vendor_name': 'VALID PARTNER',
+            'task_id': 't-valid-2',
+            'shot_id': 's-valid-2',
+            'shot_number': '1',
+            'shot_serial': 1,
+            'start_time': '12:00',
+            'end_time': '13:00',
+            'start_time_raw': '12:00:00',
+            'shot_meters': 200.0,
+            'daily_total_meters': 200.0,
+            'daily_shot_count': 1,
+            'status': 'COMPLETED',
+            'pit': 'P4',
+            'remark': '',
+        })
+
+        with patch('apps.reports.services.build_all_hdd_shot_records', return_value=mock_ds):
+            req = self.factory.get('/api/v1/reports/hdd-shots/?page=1&page_size=25')
+            res = self.view(req)
+            self.assertEqual(res.status_code, 200)
+            data = res.data['data']
+            self.assertEqual(data['pagination']['total_records'], 2)
+            self.assertEqual(data['summary']['total_meters'], 325.0)
+            self.assertIn('TEST BLOCK', data['filter_options']['blocks'])
+            for r in data['results']:
+                self.assertEqual(r['vendor_name'], 'VALID PARTNER')
+
+    def test_build_all_hdd_shot_records_excludes_test_partner_and_preserves_db_records(self):
+        from unittest.mock import patch, MagicMock
+        from apps.vendors.models import Vendor
+        from apps.machines.models import Machine
+        from apps.reports.services import build_all_hdd_shot_records
+
+        test_vendor = Vendor.objects.create(name='TEST PARTNER', external_vendor_id='ext-tp-999')
+        valid_vendor = Vendor.objects.create(name='VALID PARTNER', external_vendor_id='ext-vp-111')
+        test_machine = Machine.objects.create(
+            serial_number='TP-DB-01',
+            machine_chassis_no='TP-DB-01',
+            name='Test Machine',
+            site_name='TEST BLOCK',
+            vendor=test_vendor,
+        )
+
+        mock_client = MagicMock()
+        mock_client.get_vendors.return_value = {
+            'data': [
+                {'id': 'ext-tp-999', 'name': 'TEST PARTNER'},
+                {'id': 'ext-vp-111', 'name': 'VALID PARTNER'},
+            ]
+        }
+        mock_client.get_tasks_by_vendor.return_value = {
+            'data': [
+                {
+                    'id': 'task-valid',
+                    'locationSnapshot': {'circle': 'RAJASTHAN', 'district': 'KOTA', 'blockName': 'SANGOD'},
+                    'taskExecution': {
+                        'fieldData': {
+                            'trenching': {
+                                'trenchingMachineDetails': {
+                                    'chassisNo': 'VP-CH-11',
+                                    'vendorName': 'VALID PARTNER',
+                                    'vendorId': 'ext-vp-111',
+                                },
+                                'hddShot': [
+                                    {'id': 'shot-v1', 'shotNumber': '1', 'shotMeters': 180, 'status': 'COMPLETED', 'date': '2026-12-06', 'startTime': '09:00:00'}
+                                ],
+                            }
+                        }
+                    },
+                },
+                {
+                    'id': 'task-test-stray',
+                    'locationSnapshot': {'circle': 'RAJASTHAN', 'district': 'KOTA', 'blockName': 'TEST BLOCK'},
+                    'taskExecution': {
+                        'fieldData': {
+                            'trenching': {
+                                'trenchingMachineDetails': {
+                                    'chassisNo': 'TP-CH-99',
+                                    'vendorName': 'TEST PARTNER',
+                                    'vendorId': 'ext-tp-999',
+                                },
+                                'hddShot': [
+                                    {'id': 'shot-t1', 'shotNumber': '1', 'shotMeters': 450, 'status': 'COMPLETED', 'date': '2026-12-06', 'startTime': '10:00:00'}
+                                ],
+                            }
+                        }
+                    },
+                },
+            ]
+        }
+
+        with patch('apps.integrations.ilync_client.IlyncClient', return_value=mock_client), \
+             patch('apps.reports.services.get_live_ilync_machine_vendor_map', return_value={}):
+            dataset = build_all_hdd_shot_records(force_refresh=True)
+
+        # Must only fetch valid partner vendor tasks
+        mock_client.get_tasks_by_vendor.assert_called_once_with('ext-vp-111')
+        self.assertEqual([s['vendor_name'] for s in dataset['shots']], ['VALID PARTNER'])
+        self.assertEqual([v['name'] for v in dataset['filter_options']['vendors']], ['VALID PARTNER'])
+        self.assertNotIn('TP-DB-01', [m['chassis_number'] for m in dataset['filter_options']['machines']])
+        self.assertEqual(dataset['filter_options']['blocks'], ['SANGOD'])
+
+        # Confirm DB records were NOT deleted or modified
+        self.assertTrue(Vendor.objects.filter(pk=test_vendor.pk, name='TEST PARTNER').exists())
+        self.assertTrue(Vendor.objects.filter(pk=valid_vendor.pk, name='VALID PARTNER').exists())
+        self.assertTrue(Machine.objects.filter(pk=test_machine.pk).exists())
+
+
+
 
 
