@@ -117,3 +117,95 @@ class PlannerAPITestCase(TestCase):
         mock_get_details.side_effect = IlyncNotFoundException("Plan not found")
         response = self.client.get(f'/api/planner/non-existent-plan/')
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class BoqPlannerTests(TestCase):
+    def setUp(self):
+        from rest_framework.test import APIClient
+        self.client = APIClient()
+        self.boq_id = '74530f4f-1a61-45e3-801b-d62c4a9086b0'
+
+    def _build_sample_kmz(self):
+        import io
+        import zipfile
+        kml = """<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <Style id="LineStyle1"><LineStyle><color>ff1134fa</color></LineStyle></Style>
+    <Folder>
+      <name>BANDIKUI</name>
+      <Folder>
+        <name>Block_Router</name>
+        <Placemark>
+          <name>BANDIKUI</name>
+          <description><![CDATA[<table><tr><td>site_type</td><td>OLT</td></tr><tr><td>router_typ</td><td>B</td></tr><tr><td>asset_code</td><td>081090660BN</td></tr></table>]]></description>
+          <Point><coordinates>76.571,27.051,0</coordinates></Point>
+        </Placemark>
+      </Folder>
+      <Folder>
+        <name>GP_Layer</name>
+        <Folder>
+          <name>Existing_GP</name>
+          <Placemark>
+            <name>ABHANERI</name>
+            <description><![CDATA[<table><tr><td>site_type</td><td>GRAM_PANCHAYAT_BHAVAN</td></tr><tr><td>loc_name</td><td>ABHANERI</td></tr></table>]]></description>
+            <Point><coordinates>76.606,27.007,0</coordinates></Point>
+          </Placemark>
+        </Folder>
+      </Folder>
+      <Folder>
+        <name>OFC_Layer</name>
+        <Folder>
+          <name>OFC_Layer_Ring-A01</name>
+          <Folder>
+            <name>NEW</name>
+            <Placemark>
+              <name>RAJASTHAN</name>
+              <styleUrl>#LineStyle1</styleUrl>
+              <description><![CDATA[<table><tr><td>ofc_name</td><td>081090660BN TO ABHANERI</td></tr><tr><td>seg_length</td><td>1850.5</td></tr><tr><td>ring_no</td><td>A01</td></tr><tr><td>fiber_size</td><td>24F</td></tr><tr><td>consmethod</td><td>HDD</td></tr><tr><td>seg_asset</td><td>SEG001</td></tr><tr><td>Type</td><td>NEW</td></tr></table>]]></description>
+              <LineString><coordinates>76.571,27.051,0 76.590,27.025,0 76.606,27.007,0</coordinates></LineString>
+            </Placemark>
+          </Folder>
+        </Folder>
+      </Folder>
+    </Folder>
+  </Document>
+</kml>"""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr('doc.kml', kml)
+        return buf.getvalue()
+
+    @patch.object(IlyncPlannerService, 'get_all_boq_plans')
+    def test_boq_plans_list_endpoint(self, mock_list):
+        mock_list.return_value = {
+            'total': 1,
+            'plans': [{'id': self.boq_id, 'planName': 'GOSSAIGAON - KOKRAJHAR - ASSAM - 2635', 'boqType': 'EXTERNAL', 'lengthKm': 88.37}]
+        }
+        res = self.client.get('/api/planner/boq/plans/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()['data']['total'], 1)
+
+    def test_parse_boq_kmz_and_map_layers_endpoint(self):
+        from apps.planner.services.ilync_planner_service import _parse_boq_kmz_to_layers
+
+        kmz_bytes = self._build_sample_kmz()
+        layers = _parse_boq_kmz_to_layers(
+            kmz_bytes,
+            self.boq_id,
+            {'planName': 'BANDIKUI - DAUSA - RAJASTHAN - 660', 'boqType': 'BROWN', 'lengthKm': 1.85},
+        )
+        self.assertEqual(layers['routeCount'], 1)
+        self.assertEqual(layers['nodeCount'], 2)
+        self.assertEqual(layers['paths']['features'][0]['properties']['routeName'], '081090660BN TO ABHANERI')
+        self.assertEqual(layers['paths']['features'][0]['properties']['ringNo'], 'A01')
+        self.assertEqual(layers['paths']['features'][0]['properties']['color'], '#fa3411')
+        node_types = {n['properties']['nodeName']: n['properties']['nodeType'] for n in layers['nodes']['features']}
+        self.assertEqual(node_types['BANDIKUI'], 'BLOCK_ROUTER')
+        self.assertEqual(node_types['ABHANERI'], 'GP')
+
+        with patch.object(IlyncPlannerService, 'get_boq_plan_map_layers', return_value=layers):
+            res = self.client.get(f'/api/planner/boq/{self.boq_id}/map-layers/')
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()['data']['routeCount'], 1)
+

@@ -19,6 +19,9 @@ import { useToast } from '../../context/ToastContext';
 
 export const AlignPlanMapButton = ({
   currentPlanId = '',
+  defaultBlock = '',
+  defaultDistrict = '',
+  openTrigger = 0,
   onAlignMultiPlans = null,
   onAlignPlan = null, // Backward compatibility
   className = '',
@@ -47,20 +50,26 @@ export const AlignPlanMapButton = ({
   const [loadingPlans, setLoadingPlans] = useState(false);
   const [loadingLayers, setLoadingLayers] = useState(false);
   const [discoveredPlans, setDiscoveredPlans] = useState([]);
-  const [selectedPlanId, setSelectedPlanId] = useState(currentPlanId || '43710240-7dd9-4f05-bb87-fc36b85238e5');
+  const [selectedPlanId, setSelectedPlanId] = useState(currentPlanId || '');
   const [customPlanInput, setCustomPlanInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [errorMsg, setErrorMsg] = useState(null);
   const [loadedPlansSummary, setLoadedPlansSummary] = useState(null);
 
-  // Initialize selected plan ID from prop or default example
+  useEffect(() => {
+    if (openTrigger > 0) {
+      setIsOpen(true);
+    }
+  }, [openTrigger]);
+
+  // Initialize selected plan ID from prop
   useEffect(() => {
     if (currentPlanId) {
       setSelectedPlanId(currentPlanId);
     }
   }, [currentPlanId]);
 
-  // Fetch available plans list when modal opens
+  // Fetch available BOQ plans list when modal opens
   useEffect(() => {
     if (!isOpen) return;
 
@@ -68,34 +77,52 @@ export const AlignPlanMapButton = ({
       try {
         setLoadingPlans(true);
         setErrorMsg(null);
-        const res = await plannerService.getAllPlans({ size: 100 });
+        const res = await plannerService.getAllPlans({ size: 250 });
         const list = res?.plans || res?.content || res?.results || [];
-        setDiscoveredPlans(list);
 
-        // If no plan was selected yet, default to the first plan in list
-        if (!selectedPlanId && list.length > 0) {
-          setSelectedPlanId(list[0].id);
+        const blkQ = String(defaultBlock || '').trim().toLowerCase();
+        const dstQ = String(defaultDistrict || '').trim().toLowerCase();
+        const sorted = [...list].sort((a, b) => {
+          const score = (p) => {
+            const pBlk = String(p.blockName || '').toLowerCase();
+            const pDst = String(p.district || '').toLowerCase();
+            const pNm = String(p.planName || '').toLowerCase();
+            if (blkQ && (pBlk === blkQ || pNm.includes(blkQ))) return 2;
+            if (dstQ && (pDst === dstQ || pNm.includes(dstQ))) return 1;
+            return 0;
+          };
+          return score(b) - score(a);
+        });
+
+        setDiscoveredPlans(sorted);
+
+        // Select matching BOQ plan or first BOQ plan in list cleanly
+        if ((!selectedPlanId || !sorted.some((p) => p.id === selectedPlanId)) && sorted.length > 0) {
+          setSelectedPlanId(sorted[0].id);
         }
       } catch (err) {
-        console.error('[AlignPlanMapButton] Error discovering plans:', err);
+        console.error('[AlignPlanMapButton] Error discovering BOQ plans:', err);
+        setErrorMsg(err?.message || 'Unable to load BOQ plans from NetInfra.');
       } finally {
         setLoadingPlans(false);
       }
     };
 
     fetchDiscoveredPlans();
-  }, [isOpen]);
+  }, [isOpen, defaultBlock, defaultDistrict]);
 
-  // Filter discovered plans by search query
+  // Filter discovered BOQ plans by search query
   const filteredPlans = useMemo(() => {
     if (!searchQuery.trim()) return discoveredPlans;
     const q = searchQuery.toLowerCase().trim();
     return discoveredPlans.filter((p) => {
-      const pName = (p.planName || '').toLowerCase();
+      const pName = (p.planName || p.boqName || '').toLowerCase();
       const pId = (p.id || p.planId || '').toLowerCase();
       const dist = (p.district || '').toLowerCase();
       const blk = (p.blockName || p.block || '').toLowerCase();
-      return pName.includes(q) || pId.includes(q) || dist.includes(q) || blk.includes(q);
+      const cir = (p.circle || '').toLowerCase();
+      const bType = (p.boqType || '').toLowerCase();
+      return pName.includes(q) || pId.includes(q) || dist.includes(q) || blk.includes(q) || cir.includes(q) || bType.includes(q);
     });
   }, [discoveredPlans, searchQuery]);
 
@@ -229,7 +256,7 @@ export const AlignPlanMapButton = ({
           ...style
         }}
         onClick={() => setIsOpen(true)}
-        title="Align Map with iLync DT Planner"
+        title="Align Map with NetInfra BOQ Planner"
       >
         <LucideCompass size={15} />
         <span>Align Map</span>
@@ -294,10 +321,10 @@ export const AlignPlanMapButton = ({
                 </div>
                 <div>
                   <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: '#0f172a' }}>
-                    Align Map – DT Planner
+                    Align Map – BOQ Planner
                   </h3>
                   <p style={{ margin: '2px 0 0 0', fontSize: '0.75rem', color: '#64748b' }}>
-                    Select a plan to align and render its route on the map
+                    Select a BOQ plan to align and render its route on the map
                   </p>
                 </div>
               </div>
@@ -328,7 +355,7 @@ export const AlignPlanMapButton = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search plans by name, district, or block..."
+                  placeholder="Search BOQ plans by name, circle, district, block, or type..."
                   style={{
                     width: '100%',
                     padding: '9px 36px 9px 36px',
@@ -371,7 +398,7 @@ export const AlignPlanMapButton = ({
                       handleAddCustomPlanId();
                     }
                   }}
-                  placeholder="Paste custom Plan GUID..."
+                  placeholder="Paste custom BOQ Plan GUID..."
                   style={{
                     flex: 1,
                     padding: '7px 10px',
@@ -414,11 +441,11 @@ export const AlignPlanMapButton = ({
                 {loadingPlans ? (
                   <div style={{ padding: 28, textAlign: 'center', color: '#64748b' }}>
                     <LucideLoader2 size={24} className="animate-spin" style={{ margin: '0 auto 8px auto' }} />
-                    <div style={{ fontSize: '0.8125rem' }}>Discovering iLync DT Planner plans...</div>
+                    <div style={{ fontSize: '0.8125rem' }}>Discovering NetInfra BOQ Planner plans...</div>
                   </div>
                 ) : filteredPlans.length === 0 ? (
                   <div style={{ padding: 24, textAlign: 'center', color: '#94a3b8', fontSize: '0.8125rem' }}>
-                    No plans found matching search query.
+                    No BOQ plans found matching search query.
                   </div>
                 ) : (
                   filteredPlans.map((p) => {
@@ -458,10 +485,22 @@ export const AlignPlanMapButton = ({
                           >
                             {p.planName}
                           </div>
-                          <div style={{ fontSize: '0.75rem', color: '#64748b', display: 'flex', gap: 10, marginTop: 2, flexWrap: 'wrap' }}>
+                          <div style={{ fontSize: '0.75rem', color: '#64748b', display: 'flex', gap: 10, marginTop: 2, flexWrap: 'wrap', alignItems: 'center' }}>
+                            {p.circle && <span>Circle: <b>{p.circle}</b></span>}
                             {p.district && <span>District: <b>{p.district}</b></span>}
                             {p.blockName && <span>Block: <b>{p.blockName}</b></span>}
                             {p.lengthKm > 0 && <span>Length: <b>{p.lengthKm} km</b></span>}
+                            {p.gpCount > 0 && <span>GPs: <b>{p.gpCount}</b></span>}
+                            {p.boqType && (
+                              <span style={{ background: '#e2e8f0', color: '#334155', padding: '1px 5px', borderRadius: 4, fontSize: '0.6875rem', fontWeight: 700 }}>
+                                {p.boqType}
+                              </span>
+                            )}
+                            {p.status && (
+                              <span style={{ background: '#ecfdf5', color: '#047857', padding: '1px 5px', borderRadius: 4, fontSize: '0.6875rem', fontWeight: 700 }}>
+                                {p.status}
+                              </span>
+                            )}
                           </div>
                         </div>
                         <span
@@ -598,7 +637,7 @@ export const AlignPlanMapButton = ({
                   ) : (
                     <>
                       <LucideCompass size={16} />
-                      Align Selected Plan
+                      Align Selected BOQ Plan
                     </>
                   )}
                 </button>

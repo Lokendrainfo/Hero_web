@@ -9,6 +9,8 @@ export const isNavPathActive = (arg1, arg2) => {
   if (path === '/dashboard') return current === '/dashboard' || current === '/';
   if (path === '/map-view') return current === '/map-view';
   if (path === '/reports') return current === '/reports';
+  if (path === '/reimbursements') return current === '/reimbursements';
+  if (path === '/billing') return current === '/billing' || current === '/reimbursements';
   if (path === '/tasks') {
     if (current === '/tasks' || current.startsWith('/tasks/planning') || current.startsWith('/tasks/execution')) return true;
     if (current.startsWith('/tasks/hindrance') || current.startsWith('/tasks/otn') || current.startsWith('/tasks/ccn')) return false;

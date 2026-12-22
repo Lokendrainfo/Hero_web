@@ -7,7 +7,8 @@ import {
   LucideDollarSign, LucideFuel, LucideFileText, LucideWrench, LucideAlertOctagon, LucideAlertTriangle,
   LucidePackage, LucideBuilding, LucideUserCheck, LucideShieldCheck, LucideBell, LucideSettings, LucideX, LucideGlobe,
   LucideLayers, LucideTag, LucideLineChart, LucideArrowLeftRight, LucideBookOpen, LucideChevronDown, LucideChevronRight,
-  LucideCompass, LucideNetwork, LucideFileCheck, LucideFileSpreadsheet, LucidePlay
+  LucideCompass, LucideNetwork, LucideFileCheck, LucideFileSpreadsheet, LucidePlay,
+  LucideReceipt, LucideActivity, LucideCheckSquare
 } from 'lucide-react';
 
 export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) => {
@@ -96,6 +97,15 @@ export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) =
         { label: 'Expenses', path: '/expenses', icon: LucideDollarSign, perm: 'expenses.view' },
         { label: 'Fuel Logs', path: '/fuel', icon: LucideFuel, perm: 'fuel.view' },
         { label: 'Reports', path: '/reports', icon: LucideFileText, perm: 'reports.view' }
+      ]
+    },
+    {
+      title: 'Billing',
+      items: [
+        { label: 'Reimbursement', path: '/billing', icon: LucideReceipt, perm: ['reimbursements.view', 'expenses.view'] },
+        { label: 'Status', path: '/billing/status', icon: LucideActivity, perm: ['reimbursements.view', 'expenses.view'] },
+        { label: 'Invoices', path: '/billing/invoices', icon: LucideFileText, perm: ['reimbursements.invoices', 'reimbursements.view'] },
+        { label: 'My Action', path: '/billing/my-action', icon: LucideCheckSquare, perm: ['reimbursements.approve', 'reimbursements.view', 'expenses.approve'] }
       ]
     },
     {
@@ -232,7 +242,7 @@ export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) =
                           <NavLink
                             key={item.path}
                             to={item.path}
-                            end={item.path === '/tasks' || item.path === '/dashboard'}
+                            end={item.path === '/tasks' || item.path === '/dashboard' || item.path === '/reimbursements' || item.path === '/billing'}
                             className={() => `nav-link-item ${isActive ? 'active' : ''}`}
                             onClick={() => {
                               if (isMobileOpen && onClose) onClose();

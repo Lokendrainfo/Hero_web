@@ -502,6 +502,7 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
 
   const plannerLayerGroupsRef = useRef(new Map());
   const [activePlansList, setActivePlansList] = useState([]);
+  const [alignModalTrigger, setAlignModalTrigger] = useState(0);
 
   const handleAlignMultiPlans = (plansList, combinedBounds, summaryStats) => {
     if (!Array.isArray(plansList) || plansList.length === 0) return;
@@ -559,12 +560,21 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
       }, null);
 
       if (execBounds && execBounds.isValid()) {
-        // Keep the map focused on the execution route so it remains clearly visible!
-        mapInstanceRef.current.fitBounds(execBounds, {
-          padding: [60, 60],
-          maxZoom: 17,
-          animate: true
-        });
+        // Keep execution focused if overlapping with aligned BOQ plan; otherwise pan cleanly to the aligned BOQ bounds
+        const overlapsExec = combinedBounds ? execBounds.intersects(L.latLngBounds(combinedBounds)) : true;
+        if (overlapsExec) {
+          mapInstanceRef.current.fitBounds(execBounds, {
+            padding: [60, 60],
+            maxZoom: 17,
+            animate: true
+          });
+        } else if (combinedBounds) {
+          mapInstanceRef.current.fitBounds(combinedBounds, {
+            padding: [40, 40],
+            maxZoom: 18,
+            animate: true
+          });
+        }
       } else if (combinedBounds) {
         mapInstanceRef.current.fitBounds(combinedBounds, {
           padding: [40, 40],
@@ -2366,6 +2376,9 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
           {!isBharatNetMap && (
             <AlignPlanMapButton
               currentPlanId={executionData?.planId || executionData?.plan_id || ''}
+              defaultBlock={executionData?.block || ''}
+              defaultDistrict={executionData?.district || ''}
+              openTrigger={alignModalTrigger}
               onAlignMultiPlans={handleAlignMultiPlans}
               onAlignPlan={handleAlignPlan}
             />
@@ -2546,11 +2559,12 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
           <div ref={mapContainerRef} style={{ width: '100%', height: '100%', zIndex: 1 }} />
         )}
 
-        {/* DT Planner Multi-Plan Layer Management Panel */}
+        {/* BOQ Planner Multi-Plan Layer Management Panel */}
         <PlanLayerManagementPanel
           activePlansList={activePlansList}
           onToggleVisibility={togglePlanVisibility}
           onRemovePlan={removePlanFromMap}
+          onOpenAlignModal={() => setAlignModalTrigger((c) => c + 1)}
           onFitBounds={() => {
             const visiblePlans = activePlansList.filter((p) => p.visible);
             const bounds = calculateMultiPlanBounds(visiblePlans);

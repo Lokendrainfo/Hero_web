@@ -100,7 +100,7 @@ export const PlanLayerManagementPanel = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <LucideLayers size={16} style={{ color: '#38bdf8' }} />
           <span style={{ fontWeight: 600, fontSize: '0.875rem' }}>
-            DT Planner Layers ({visiblePlansCount}/{totalPlans})
+            BOQ Planner Layers ({visiblePlansCount}/{totalPlans})
           </span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -314,7 +314,7 @@ export const PlanLayerManagementPanel = ({
               gap: 6
             }}
           >
-            <LucidePlus size={14} /> Add / Manage Plans
+            <LucidePlus size={14} /> Switch / Align BOQ Plan
           </button>
         </div>
       )}

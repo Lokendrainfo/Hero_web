@@ -59,6 +59,14 @@ SYSTEM_PERMISSIONS = [
     ("expenses.export", "Export Expenses", "Expenses", "Export expense reports to Excel/PDF"),
     ("expenses.manage", "Manage Expense Records", "Expenses", "Full control over site expenses"),
 
+    # NetInfra Billing & Reimbursements
+    ("reimbursements.view", "View Reimbursements", "Reimbursements", "View NetInfra reimbursement claims, catalog, and statuses"),
+    ("reimbursements.create", "Create & Edit Reimbursements", "Reimbursements", "Create draft or submitted reimbursement claims and upload documents"),
+    ("reimbursements.approve", "Approve & Reject Reimbursements", "Reimbursements", "Approve or reject pending reimbursement claims in My Action"),
+    ("reimbursements.bulk", "Bulk Upload Reimbursements", "Reimbursements", "Download Excel templates and bulk upload reimbursement claims"),
+    ("reimbursements.invoices", "Manage Reimbursement Invoices", "Reimbursements", "Create, edit, and submit tax invoices and demand notes"),
+    ("reimbursements.masters", "Manage Billing Masters", "Reimbursements", "View and configure NetInfra billing masters and rules"),
+
     # Fuel Logs
     ("fuel.view", "View Fuel Logs", "Fuel Logs", "View machine fuel consumption logs and efficiency"),
     ("fuel.create", "Log Fuel Entry", "Fuel Logs", "Create machine fuel consumption entry"),
@@ -207,6 +215,7 @@ DEFAULT_ROLES = {
             "team.view", "team.create", "team.edit", "team.assign", "tracking.view",
             "attendance.view", "attendance.approve", "attendance.reject", "attendance.export",
             "expenses.view", "expenses.approve", "expenses.reject", "expenses.export",
+            "reimbursements.view", "reimbursements.create", "reimbursements.approve", "reimbursements.bulk", "reimbursements.invoices", "reimbursements.masters",
             "fuel.view", "refuel.view", "refuel.approve", "refuel.reject", "alerts.view", "breakdowns.view", "breakdowns.manage",
             "reports.view", "reports.export", "reports.download", "users.view", "expense_categories.view", "expense_subcategories.view", "masters.view"
         ]
@@ -221,6 +230,7 @@ DEFAULT_ROLES = {
             "tasks.view", "tasks.edit", "tasks.approve", "tasks.assign", "tasks.export",
             "vendors.view", "machines.view", "team.view", "team.edit", "tracking.view",
             "attendance.view", "attendance.approve", "expenses.view", "expenses.approve",
+            "reimbursements.view", "reimbursements.create", "reimbursements.approve", "reimbursements.invoices",
             "fuel.view", "refuel.view", "refuel.approve", "alerts.view", "breakdowns.view", "reports.view"
         ]
     },
@@ -234,6 +244,7 @@ DEFAULT_ROLES = {
             "tasks.view", "tasks.edit", "tasks.assign",
             "team.view", "team.edit", "attendance.view", "attendance.approve", "attendance.create",
             "expenses.view", "expenses.create", "expenses.approve",
+            "reimbursements.view", "reimbursements.create", "reimbursements.approve",
             "fuel.view", "refuel.view", "refuel.create", "refuel.approve", "breakdowns.view", "breakdowns.create", "reports.view"
         ]
     },
@@ -248,6 +259,7 @@ DEFAULT_ROLES = {
             "machines.view", "team.view", "team.create", "team.edit", "team.assign", "tracking.view",
             "attendance.view", "attendance.create", "attendance.approve", "attendance.export",
             "expenses.view", "expenses.create", "expenses.export",
+            "reimbursements.view", "reimbursements.create", "reimbursements.bulk", "reimbursements.invoices",
             "fuel.view", "refuel.view", "refuel.create", "refuel.approve", "breakdowns.view", "breakdowns.create", "reports.view",
             "machine_shift.view", "machine_shift.create"
         ]
@@ -261,6 +273,7 @@ DEFAULT_ROLES = {
             "dashboard.view", "mapview.dashboard", "mapview.view", "chartview.view",
             "tasks.view", "tasks.edit", "machines.view", "team.view",
             "attendance.view", "attendance.create", "expenses.view", "expenses.create",
+            "reimbursements.view", "reimbursements.create",
             "fuel.view", "refuel.view", "refuel.create", "breakdowns.view", "breakdowns.create",
             "machine_shift.view", "machine_shift.create"
         ]

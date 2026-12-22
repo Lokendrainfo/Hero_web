@@ -41,6 +41,11 @@ const Attendance = lazyComponent(() => import('../pages/attendance/Attendance'),
 const Expenses = lazyComponent(() => import('../pages/expenses/Expenses'), 'Expenses');
 const ExpenseCategoryMaster = lazyComponent(() => import('../pages/expenses/ExpenseCategoryMaster'), 'ExpenseCategoryMaster');
 const ExpenseSubcategoryMaster = lazyComponent(() => import('../pages/expenses/ExpenseSubcategoryMaster'), 'ExpenseSubcategoryMaster');
+const ReimbursementClaimsPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementClaimsPage'), 'ReimbursementClaimsPage');
+const ReimbursementApprovalsPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementApprovalsPage'), 'ReimbursementApprovalsPage');
+const ReimbursementBulkPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementBulkPage'), 'ReimbursementBulkPage');
+const ReimbursementInvoicesPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementInvoicesPage'), 'ReimbursementInvoicesPage');
+const ReimbursementMastersPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementMastersPage'), 'ReimbursementMastersPage');
 const FuelDashboard = lazyComponent(() => import('../pages/fuel/FuelDashboard'), 'FuelDashboard');
 const Refuel = lazyComponent(() => import('../pages/refuel/Refuel'), 'Refuel');
 const Reports = lazyComponent(() => import('../pages/reports/Reports'), 'Reports');
@@ -140,6 +145,16 @@ export const AppRoutes = () => {
             <Route path="/expenses" element={<Expenses />} />
             <Route path="/expense-categories" element={<ExpenseCategoryMaster />} />
             <Route path="/expense-subcategories" element={<ExpenseSubcategoryMaster />} />
+            <Route path="/billing" element={<ReimbursementClaimsPage mode="billing" />} />
+            <Route path="/billing/status" element={<ReimbursementClaimsPage mode="status" />} />
+            <Route path="/billing/invoices" element={<ReimbursementInvoicesPage />} />
+            <Route path="/billing/my-action" element={<ReimbursementApprovalsPage />} />
+            <Route path="/reimbursements" element={<ReimbursementClaimsPage mode="billing" />} />
+            <Route path="/reimbursements/status" element={<ReimbursementClaimsPage mode="status" />} />
+            <Route path="/reimbursements/approvals" element={<ReimbursementApprovalsPage />} />
+            <Route path="/reimbursements/bulk" element={<ReimbursementBulkPage />} />
+            <Route path="/reimbursements/invoices" element={<ReimbursementInvoicesPage />} />
+            <Route path="/reimbursements/masters" element={<ReimbursementMastersPage />} />
             <Route path="/fuel" element={<FuelDashboard />} />
             <Route path="/refuel" element={<Refuel />} />
             <Route path="/reports" element={<Reports />} />

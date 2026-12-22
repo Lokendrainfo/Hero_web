@@ -62,6 +62,7 @@ INSTALLED_APPS = [
     'apps.integrations',
     'apps.machine_shift',
     'apps.planner',
+    'apps.reimbursements',
 ]
 
 MIDDLEWARE = [

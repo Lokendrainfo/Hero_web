@@ -411,16 +411,33 @@ export const renderPlannerLayersOnLeaflet = (
     const rName = props.routeName || props.name || props.routeCode || `Route Segment #${idx + 1}`;
     const rCode = props.routeCode || props.code || '';
     const rLength = props.lengthKm || props.length || props.segmentLength || '';
-    const rSource = props.source || 'iLync DT Planner';
+    const rSource = props.source || 'NetInfra BOQ Planner';
+    const rScope = props.scopeType || '';
+    const rRing = props.ringNo || '';
+    const rFiber = [props.fiberSize, props.consMethod].filter(Boolean).join(' · ');
 
     const lineStyle = {
       color: strokeColor,
-      weight: 4,
-      opacity: 0.95,
-      dashArray: props.status === 'PLANNED' ? '6, 6' : null,
+      weight: props.scopeType === 'EXCLUDED' ? 2.5 : 4,
+      opacity: props.scopeType === 'EXCLUDED' ? 0.65 : 0.95,
+      dashArray: props.dashed || props.status === 'EXCLUDED' ? '6, 6' : null,
       lineCap: 'round',
       lineJoin: 'round',
     };
+
+    const popupContent = `
+      <div style="font-family: sans-serif; font-size: 13px; padding: 4px; min-width: 195px;">
+        ${planName ? `<div style="color: #64748b; font-size: 11px; font-weight: 600;">BOQ: ${planName}</div>` : ''}
+        <div style="font-weight: 700; color: #0f172a; font-size: 14px; margin-bottom: 4px;">${rName}</div>
+        ${rCode ? `<div style="color: #64748b; font-size: 11px;">Code: <b>${rCode}</b></div>` : ''}
+        ${rRing ? `<div style="color: #64748b; font-size: 11px;">Ring: <b>${rRing}</b>${rScope ? ` · Type: <b>${rScope}</b>` : ''}</div>` : (rScope ? `<div style="color: #64748b; font-size: 11px;">Scope: <b>${rScope}</b></div>` : '')}
+        ${rFiber ? `<div style="color: #64748b; font-size: 11px;">Spec: <b>${rFiber}</b></div>` : ''}
+        ${rLength ? `<div style="color: #0284c7; font-size: 12px; margin-top: 2px;">Length: <b>${rLength} km</b></div>` : ''}
+        <div style="margin-top: 6px; font-size: 11px; color: #475569; background: #f1f5f9; padding: 2px 6px; border-radius: 4px; display: inline-block;">
+          Source: ${rSource}
+        </div>
+      </div>
+    `;
 
     if (geom.type === 'LineString') {
       const latLngs = (geom.coordinates || [])
@@ -429,17 +446,6 @@ export const renderPlannerLayersOnLeaflet = (
 
       if (latLngs.length >= 2) {
         const polyline = L.polyline(latLngs, lineStyle);
-        const popupContent = `
-          <div style="font-family: sans-serif; font-size: 13px; padding: 4px; min-width: 180px;">
-            ${planName ? `<div style="color: #64748b; font-size: 11px; font-weight: 600;">Plan: ${planName}</div>` : ''}
-            <div style="font-weight: 700; color: #0f172a; font-size: 14px; margin-bottom: 4px;">${rName}</div>
-            ${rCode ? `<div style="color: #64748b; font-size: 11px;">Code: <b>${rCode}</b></div>` : ''}
-            ${rLength ? `<div style="color: #3b82f6; font-size: 12px; margin-top: 2px;">Length: <b>${rLength} km</b></div>` : ''}
-            <div style="margin-top: 6px; font-size: 11px; color: #64748b; background: #f1f5f9; padding: 2px 6px; border-radius: 4px; display: inline-block;">
-              Source: ${rSource}
-            </div>
-          </div>
-        `;
         polyline.bindPopup(popupContent);
         polyline.bindTooltip(rName, { sticky: true });
         leafletGroup.addLayer(polyline);
@@ -449,6 +455,7 @@ export const renderPlannerLayersOnLeaflet = (
         const latLngs = (seg || []).map(geoJsonToLeafletLatLng).filter(Boolean);
         if (latLngs.length >= 2) {
           const polyline = L.polyline(latLngs, lineStyle);
+          polyline.bindPopup(popupContent);
           polyline.bindTooltip(rName, { sticky: true });
           leafletGroup.addLayer(polyline);
         }
@@ -473,6 +480,7 @@ export const renderPlannerLayersOnLeaflet = (
     const nType = props.nodeType || props.topologyType || 'NODE';
     const nCode = props.nodeCode || props.code || '';
     const isGp = isGpNode(props, nType);
+    const isBlockRouter = String(nType).toUpperCase() === 'BLOCK_ROUTER' || String(nType).toUpperCase() === 'OLT';
 
     let marker;
     if (isGp) {
@@ -480,9 +488,18 @@ export const renderPlannerLayersOnLeaflet = (
         icon: createGpNodeIcon(),
         zIndexOffset: 1200,
       });
+    } else if (isBlockRouter) {
+      marker = L.circleMarker(latLng, {
+        radius: 8,
+        fillColor: '#1d4ed8',
+        color: '#ffffff',
+        weight: 2.5,
+        opacity: 1,
+        fillOpacity: 0.95,
+      });
     } else {
       marker = L.circleMarker(latLng, {
-        radius: 6,
+        radius: 5,
         fillColor: nodeColor,
         color: '#ffffff',
         weight: 2,

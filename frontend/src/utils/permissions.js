@@ -24,6 +24,7 @@ export const getDefaultRoute = (permissions = [], isAdmin = false) => {
   if (perms.includes('tasks.view')) return '/tasks';
   if (perms.includes('team.view')) return '/team';
   if (perms.includes('attendance.view')) return '/attendance';
+  if (perms.includes('reimbursements.view')) return '/billing';
   if (perms.includes('expenses.view')) return '/expenses';
   if (perms.includes('fuel.view')) return '/fuel';
   if (perms.includes('refuel.view')) return '/refuel';
