@@ -102,7 +102,21 @@ export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) =
     {
       title: 'Billing',
       items: [
-        { label: 'Reimbursement', path: '/billing', icon: LucideReceipt, perm: ['reimbursements.view', 'expenses.view'] },
+        {
+          label: 'Reimbursement',
+          path: '/billing/reimbursement/connectivity-charges',
+          matchPrefix: '/billing/reimbursement',
+          icon: LucideReceipt,
+          perm: ['reimbursements.view', 'expenses.view'],
+          children: [
+            { label: 'Connectivity Charges', path: '/billing/reimbursement/connectivity-charges', perm: ['reimbursements.view', 'expenses.view'] },
+            { label: 'EB Connection Charges', path: '/billing/reimbursement/eb-connection-charges', perm: ['reimbursements.view', 'expenses.view'] },
+            { label: 'Energy Charges', path: '/billing/reimbursement/energy-charges', perm: ['reimbursements.view', 'expenses.view'] },
+            { label: 'QA Charges', path: '/billing/reimbursement/qa-charges', perm: ['reimbursements.view', 'expenses.view'] },
+            { label: 'Rent', path: '/billing/reimbursement/rent', perm: ['reimbursements.view', 'expenses.view'] },
+            { label: 'ROW Charges', path: '/billing/reimbursement/row-charges', perm: ['reimbursements.view', 'expenses.view'] }
+          ]
+        },
         { label: 'Status', path: '/billing/status', icon: LucideActivity, perm: ['reimbursements.view', 'expenses.view'] },
         { label: 'Invoices', path: '/billing/invoices', icon: LucideFileText, perm: ['reimbursements.invoices', 'reimbursements.view'] },
         { label: 'My Action', path: '/billing/my-action', icon: LucideCheckSquare, perm: ['reimbursements.approve', 'reimbursements.view', 'expenses.approve'] }
@@ -158,10 +172,21 @@ export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) =
     }
   ];
 
+  const [expandedMenus, setExpandedMenus] = useState(() => ({
+    '/billing/reimbursement': true,
+  }));
+
+  const toggleSubMenu = (key) => {
+    setExpandedMenus(prev => ({ ...prev, [key]: !prev[key] }));
+  };
+
   // Auto-expand section if active route is inside it
   useEffect(() => {
     menuSections.forEach(section => {
-      const hasActiveChild = section.items.some(item => isNavPathActive(pathname, item.path));
+      const hasActiveChild = section.items.some(item =>
+        isNavPathActive(pathname, item.path) ||
+        (item.children && item.children.some(c => isNavPathActive(pathname, c.path)))
+      );
       if (hasActiveChild && collapsedSections[section.title]) {
         setCollapsedSections(prev => {
           const next = { ...prev, [section.title]: false };
@@ -171,6 +196,11 @@ export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) =
           return next;
         });
       }
+      section.items.forEach(item => {
+        if (item.children && (pathname.startsWith(item.matchPrefix || item.path) || item.children.some(c => isNavPathActive(pathname, c.path)))) {
+          setExpandedMenus(prev => (prev[item.matchPrefix || item.path] ? prev : { ...prev, [item.matchPrefix || item.path]: true }));
+        }
+      });
     });
   }, [pathname]);
 
@@ -237,6 +267,56 @@ export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) =
                     ) : (
                       visibleItems.map((item) => {
                         const Icon = item.icon;
+                        if (Array.isArray(item.children) && item.children.length > 0) {
+                          const visibleChildren = item.children.filter(c => canSee(c.perm));
+                          const menuKey = item.matchPrefix || item.path;
+                          const isOpenSub = Boolean(expandedMenus[menuKey]);
+                          const isParentActive =
+                            pathname === '/billing' ||
+                            pathname === '/reimbursements' ||
+                            pathname.startsWith(menuKey) ||
+                            visibleChildren.some(c => isNavPathActive(pathname, c.path));
+
+                          return (
+                            <div key={item.label} className="nav-nested-node">
+                              <button
+                                type="button"
+                                className={`nav-nested-btn nav-level-0 ${isParentActive ? 'active-parent' : ''}`}
+                                onClick={() => toggleSubMenu(menuKey)}
+                                aria-expanded={isOpenSub}
+                              >
+                                <div className="node-left">
+                                  <Icon size={18} className="node-icon" />
+                                  <span className="nav-label">{item.label}</span>
+                                </div>
+                                <LucideChevronRight size={14} className={`node-chevron ${isOpenSub ? 'expanded' : ''}`} />
+                              </button>
+                              {isOpenSub && (
+                                <div className="nav-nested-children">
+                                  {visibleChildren.map((child) => {
+                                    const isChildActive = isNavPathActive(pathname, child.path);
+                                    return (
+                                      <NavLink
+                                        key={child.path}
+                                        to={child.path}
+                                        className={() => `nav-nested-btn nav-level-1 ${isChildActive ? 'active-leaf' : ''}`}
+                                        onClick={() => {
+                                          if (isMobileOpen && onClose) onClose();
+                                        }}
+                                      >
+                                        <div className="node-left">
+                                          <span className="node-bullet" />
+                                          <span className="node-label">{child.label}</span>
+                                        </div>
+                                      </NavLink>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+
                         const isActive = isNavPathActive(pathname, item.path);
                         return (
                           <NavLink

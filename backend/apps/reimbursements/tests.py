@@ -150,3 +150,17 @@ class NetInfraReimbursementsAPITests(TestCase):
         self.assertIn('circles', data)
         self.assertIn('districts', data)
         self.assertIn('blocks', data)
+
+    @patch('apps.reimbursements.client.NetInfraBillingClient.request_raw')
+    def test_location_master_and_snapshot_endpoints(self, mock_req):
+        mock_req.side_effect = [
+            MockUpstreamResponse({'success': True, 'data': {'circles': [{'key': 'ASSAM', 'value': 'ASSAM'}], 'districts': {}, 'blocks': {}, 'locations': {}}}, 200),
+            MockUpstreamResponse({'success': True, 'data': {'circle': 'ASSAM', 'district': 'BAJALI', 'blockId': '2489'}}, 200),
+        ]
+        r_master = self.client.get('/api/v1/billing/locations/master')
+        self.assertEqual(r_master.status_code, 200)
+        self.assertEqual(r_master.json()['data']['circles'][0]['key'], 'ASSAM')
+
+        r_snap = self.client.get('/api/v1/billing/locations/snapshot/2489')
+        self.assertEqual(r_snap.status_code, 200)
+        self.assertEqual(r_snap.json()['data']['blockId'], '2489')

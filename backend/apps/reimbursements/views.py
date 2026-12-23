@@ -259,6 +259,29 @@ class BillingLocationsHierarchyView(NetInfraBillingBaseView):
         return Response({'success': True, 'data': data}, status=status.HTTP_200_OK)
 
 
+class BillingLocationMasterView(NetInfraBillingBaseView):
+    """GET /api/billing/locations/master -> upstream GET /api/master/data?module=LOCATION"""
+
+    def get(self, request):
+        resp = self.get_client(request).request_raw(
+            'GET',
+            '/api/master/data',
+            params={'module': 'LOCATION'},
+        )
+        return _forward_json_response(resp)
+
+
+class BillingLocationSnapshotByBlockView(NetInfraBillingBaseView):
+    """GET /api/billing/locations/snapshot/<block_id> -> upstream GET /api/locations/snapshots/by-block/<block_id>"""
+
+    def get(self, request, block_id):
+        resp = self.get_client(request).request_raw(
+            'GET',
+            f'/api/locations/snapshots/by-block/{block_id}',
+        )
+        return _forward_json_response(resp)
+
+
 class BillingCatalogView(NetInfraBillingBaseView):
     """GET /api/billing/reimbursement/catalog"""
 

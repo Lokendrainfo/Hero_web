@@ -73,6 +73,12 @@ export const reimbursementService = {
   getLocationsHierarchy: (refresh = false) =>
     api.get('/billing/locations/hierarchy', withNetInfra({ params: refresh ? { refresh: 'true' } : {} })),
 
+  getLocationMaster: () =>
+    api.get('/billing/locations/master', withNetInfra()),
+
+  getLocationSnapshotByBlock: (blockId) =>
+    api.get(`/billing/locations/snapshot/${encodeURIComponent(blockId)}`, withNetInfra()),
+
   // --- Catalog & Views (Folder 3) ---
   getCatalog: () => api.get('/billing/reimbursement/catalog', withNetInfra()),
   getGstStates: () => api.get('/billing/views/gst-states', withNetInfra()),
@@ -136,9 +142,10 @@ export const reimbursementService = {
     api.post('/reimbursements/upload-url', { fileName, contentType, sizeBytes }, withNetInfra()),
 
   uploadClaimFile: async (file) => {
+    const inferredType = file.type || (String(file.name || '').toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream');
     const meta = {
       fileName: file.name,
-      contentType: file.type || 'application/octet-stream',
+      contentType: inferredType,
       sizeBytes: file.size || 0,
     };
     const res = await api.post('/reimbursements/upload-url', meta, withNetInfra());
@@ -160,6 +167,7 @@ export const reimbursementService = {
     return {
       path: storedPath,
       fileName: file.name,
+      uploadedAt: new Date().toISOString(),
       contentType: meta.contentType,
       sizeBytes: meta.sizeBytes,
       raw: data,

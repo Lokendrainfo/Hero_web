@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
 import {
   LucidePlus,
   LucideRefreshCw,
@@ -86,17 +87,27 @@ const EMPTY_FORM = () => ({
 });
 
 const REIMBURSEMENT_CATEGORY_TABS = [
-  { label: 'Connectivity Charges', code: 'CONNECTIVITY_CHARGES' },
-  { label: 'EB Connection Charges', code: 'EB_CONNECTION_CHARGES' },
-  { label: 'Energy Charges', code: 'ENERGY_CHARGES' },
-  { label: 'QA Charges', code: 'QA_CHARGES' },
-  { label: 'Rent', code: 'RENT' },
-  { label: 'ROW Charges', code: 'ROW_CHARGES' },
+  { slug: 'connectivity-charges', label: 'Connectivity Charges', code: 'CONNECTIVITY_CHARGES' },
+  { slug: 'eb-connection-charges', label: 'EB Connection Charges', code: 'EB_CONNECTION_CHARGES' },
+  { slug: 'energy-charges', label: 'Energy Charges', code: 'ENERGY_CHARGES' },
+  { slug: 'qa-charges', label: 'QA Charges', code: 'QA_CHARGES' },
+  { slug: 'rent', label: 'Rent', code: 'RENT' },
+  { slug: 'row-charges', label: 'ROW Charges', code: 'ROW_CHARGES' },
 ];
 
 export const ReimbursementClaimsPage = ({ mode = 'billing' }) => {
+  const { categorySlug } = useParams();
+  const navigate = useNavigate();
   const isStatusView = mode === 'status';
   const { showToast } = useToast();
+
+  const resolvedTab = useMemo(() => {
+    if (isStatusView) return null;
+    return (
+      REIMBURSEMENT_CATEGORY_TABS.find((t) => t.slug === categorySlug) ||
+      REIMBURSEMENT_CATEGORY_TABS[0]
+    );
+  }, [categorySlug, isStatusView]);
 
   const [claims, setClaims] = useState([]);
   const [pageInfo, setPageInfo] = useState({ currentPage: 0, pageSize: 20, totalElements: 0, totalPages: 0 });
@@ -112,20 +123,21 @@ export const ReimbursementClaimsPage = ({ mode = 'billing' }) => {
   // Filters matching Postman collection
   const [page, setPage] = useState(0);
   const [size, setSize] = useState(20);
-  const [activeCategoryTab, setActiveCategoryTab] = useState(REIMBURSEMENT_CATEGORY_TABS[0]);
-  const [filterCategoryCode, setFilterCategoryCode] = useState(isStatusView ? '' : REIMBURSEMENT_CATEGORY_TABS[0].code);
+  const [activeCategoryTab, setActiveCategoryTab] = useState(resolvedTab || REIMBURSEMENT_CATEGORY_TABS[0]);
+  const [filterCategoryCode, setFilterCategoryCode] = useState(isStatusView ? '' : (resolvedTab?.code || REIMBURSEMENT_CATEGORY_TABS[0].code));
   const [filterSubCategoryCode, setFilterSubCategoryCode] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
 
   useEffect(() => {
     setPage(0);
+    setFilterSubCategoryCode('');
     if (isStatusView) {
       setFilterCategoryCode('');
-    } else {
-      setActiveCategoryTab(REIMBURSEMENT_CATEGORY_TABS[0]);
-      setFilterCategoryCode(REIMBURSEMENT_CATEGORY_TABS[0].code);
+    } else if (resolvedTab) {
+      setActiveCategoryTab(resolvedTab);
+      setFilterCategoryCode(resolvedTab.code);
     }
-  }, [isStatusView]);
+  }, [isStatusView, resolvedTab]);
 
   // Modals
   const [formOpen, setFormOpen] = useState(false);
@@ -324,69 +336,12 @@ export const ReimbursementClaimsPage = ({ mode = 'billing' }) => {
   }, [formOpen, fetchPaidEarlier, formState.category, formState.subCategory]);
 
   const openCreateModal = () => {
-    setEditingClaimId(null);
-    const base = EMPTY_FORM();
-    if (!isStatusView && activeCategoryTab) {
-      const catName = activeCategoryTab.label;
-      const matchingSubs = catalog.items.filter(
-        (it) => it.category === catName || it.categoryCode === activeCategoryTab.code,
-      );
-      const firstSub = matchingSubs[0];
-      const subM = firstSub ? subCategoriesMaster.find((s) => s.name === firstSub.subCategory) : null;
-      base.category = firstSub?.category || catName;
-      base.categoryCode = activeCategoryTab.code;
-      base.subCategory = firstSub?.subCategory || '';
-      base.subCategoryCode = firstSub?.subCategoryCode || subM?.code || subM?.data?.code || (firstSub ? toCodeFallback(`${base.category}_${firstSub.subCategory}`) : '');
-      base.frequency = firstSub?.frequencies?.[0]?.value || '';
-    }
-    setFormState(base);
-    setPaidEarlier([]);
-    setFormOpen(true);
+    const matched = REIMBURSEMENT_CATEGORY_TABS.find((t) => t.code === filterCategoryCode);
+    navigate(`/billing/reimbursement/${matched?.slug || 'connectivity-charges'}`);
   };
 
-  const openEditModal = async (claim) => {
-    try {
-      const res = await reimbursementService.getClaim(claim.id);
-      const c = res?.data || claim;
-      setEditingClaimId(c.id);
-      setFormState({
-        category: c.category || '',
-        subCategory: c.subCategory || '',
-        categoryCode: c.categoryCode || toCodeFallback(c.category),
-        subCategoryCode: c.subCategoryCode || toCodeFallback(c.subCategory),
-        frequency: c.frequency || '',
-        circleId: c.circleId || c.circleName || '',
-        circleName: c.circleName || c.circleId || '',
-        districtId: c.districtId || c.districtName || '',
-        districtName: c.districtName || c.districtId || '',
-        blockId: c.blockId || c.blockName || '',
-        blockName: c.blockName || c.blockId || '',
-        gpId: c.gpId || '',
-        gpName: c.gpName || '',
-        claimPeriodFrom: c.claimPeriodFrom ? String(c.claimPeriodFrom).slice(0, 10) : '',
-        claimPeriodTo: c.claimPeriodTo ? String(c.claimPeriodTo).slice(0, 10) : '',
-        description: c.description || '',
-        payments:
-          Array.isArray(c.payments) && c.payments.length > 0
-            ? c.payments.map((p) => ({
-                amount: p.amount ?? '',
-                gstPercent: p.gstPercent ?? 18,
-                gstAmount: p.gstAmount ?? 0,
-                remarks: p.remarks || '',
-              }))
-            : [EMPTY_PAYMENT_ROW()],
-        files: {
-          documents: c.files?.documents || [],
-          paymentDocuments: c.files?.paymentDocuments || [[]],
-          paymentPdfs: c.files?.paymentPdfs || [[]],
-          approval: c.files?.approval || [],
-          supporting: c.files?.supporting || [],
-        },
-      });
-      setFormOpen(true);
-    } catch (err) {
-      showToast(err?.message || 'Failed to load claim details for editing.', 'error');
-    }
+  const openEditModal = (claim) => {
+    navigate(`/billing/reimbursement/claim/${encodeURIComponent(claim.id)}`);
   };
 
   const handleCategoryChange = (catName) => {
@@ -624,11 +579,13 @@ export const ReimbursementClaimsPage = ({ mode = 'billing' }) => {
     <div className="page-container">
       <div className="page-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem', marginBottom: '1rem' }}>
         <div>
-          <h1 className="page-title">{isStatusView ? 'Billing — Status' : 'Billing — Reimbursement'}</h1>
+          <h1 className="page-title">
+            {isStatusView ? 'Billing — Status' : `Reimbursement — ${activeCategoryTab?.label || 'Claims'}`}
+          </h1>
           <p className="page-subtitle">
             {isStatusView
               ? 'Track claim status progression across NetInfra Billing (`/api/reimbursements`)'
-              : 'Create, manage, and submit reimbursement claims (`/api/reimbursements`, `/api/billing/reimbursement/catalog`)'}
+              : `Create, manage, and submit ${activeCategoryTab?.label || 'reimbursement'} claims`}
           </p>
         </div>
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -645,58 +602,6 @@ export const ReimbursementClaimsPage = ({ mode = 'billing' }) => {
       </div>
 
       <NetInfraSessionBar onSessionChange={() => { loadMetadata(); loadClaims(); }} />
-
-      {/* 6 Reimbursement Category Navigation Tabs */}
-      {!isStatusView && (
-        <div
-          role="tablist"
-          aria-label="Reimbursement categories"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '1.75rem',
-            borderBottom: '1px solid #e2e8f0',
-            background: '#ffffff',
-            padding: '0 1rem',
-            marginBottom: '1rem',
-            borderRadius: '8px 8px 0 0',
-            overflowX: 'auto',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {REIMBURSEMENT_CATEGORY_TABS.map((tab) => {
-            const isActive = activeCategoryTab?.code === tab.code;
-            return (
-              <button
-                key={tab.code}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => {
-                  setActiveCategoryTab(tab);
-                  setFilterCategoryCode(tab.code);
-                  setFilterSubCategoryCode('');
-                  setPage(0);
-                }}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  borderBottom: isActive ? '2px solid #0f172a' : '2px solid transparent',
-                  padding: '0.8rem 0.15rem',
-                  fontSize: '0.875rem',
-                  fontWeight: isActive ? 600 : 500,
-                  color: isActive ? '#0f172a' : '#64748b',
-                  cursor: 'pointer',
-                  transition: 'color 0.15s ease, border-color 0.15s ease',
-                  flexShrink: 0,
-                }}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
-      )}
 
       {/* KPI Strip */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '0.85rem', marginBottom: '1rem' }}>
@@ -826,13 +731,13 @@ export const ReimbursementClaimsPage = ({ mode = 'billing' }) => {
                 claims.map((claim) => {
                   const st = String(claim.status || 'DRAFT').toUpperCase();
                   const badge = STATUS_COLORS[st] || STATUS_COLORS.PENDING;
-                  const canEdit = st === 'DRAFT' || st === 'RETURNED';
+                  const canEdit = claim.editable === true || (claim.editable !== false && !claim.paidThenRejected && (st === 'DRAFT' || st === 'RETURNED' || st === 'REJECTED'));
                   const canDelete = st === 'DRAFT';
 
                   return (
                     <tr key={claim.id}>
                       <td>
-                        <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>{claim.claimNumber || claim.claimNo || claim.id}</div>
+                        <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>{claim.claimId || claim.claimNumber || claim.claimNo || claim.id}</div>
                         <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                           {claim.createdAt ? String(claim.createdAt).slice(0, 10) : ''}
                         </div>
@@ -843,9 +748,9 @@ export const ReimbursementClaimsPage = ({ mode = 'billing' }) => {
                       </td>
                       <td>{claim.frequency || '—'}</td>
                       <td>
-                        <div>{claim.circleName || claim.circleId || '—'}</div>
+                        <div>{claim.circleName || claim.circleId || '—'}{claim.ring ? ` · ${claim.ring}` : ''}</div>
                         <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-                          {[claim.districtName || claim.districtId, claim.blockName || claim.blockId].filter(Boolean).join(' / ') || 'Circle Level'}
+                          {[claim.districtName || claim.districtId, claim.blockName || claim.blockId, claim.gpName || claim.gpCode].filter(Boolean).join(' / ') || 'Circle Level'}
                         </div>
                       </td>
                       <td style={{ fontSize: '0.8rem' }}>

@@ -42,6 +42,7 @@ const Expenses = lazyComponent(() => import('../pages/expenses/Expenses'), 'Expe
 const ExpenseCategoryMaster = lazyComponent(() => import('../pages/expenses/ExpenseCategoryMaster'), 'ExpenseCategoryMaster');
 const ExpenseSubcategoryMaster = lazyComponent(() => import('../pages/expenses/ExpenseSubcategoryMaster'), 'ExpenseSubcategoryMaster');
 const ReimbursementClaimsPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementClaimsPage'), 'ReimbursementClaimsPage');
+const ReimbursementClaimFormPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementClaimFormPage'), 'ReimbursementClaimFormPage');
 const ReimbursementApprovalsPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementApprovalsPage'), 'ReimbursementApprovalsPage');
 const ReimbursementBulkPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementBulkPage'), 'ReimbursementBulkPage');
 const ReimbursementInvoicesPage = lazyComponent(() => import('../pages/reimbursements/ReimbursementInvoicesPage'), 'ReimbursementInvoicesPage');
@@ -145,11 +146,14 @@ export const AppRoutes = () => {
             <Route path="/expenses" element={<Expenses />} />
             <Route path="/expense-categories" element={<ExpenseCategoryMaster />} />
             <Route path="/expense-subcategories" element={<ExpenseSubcategoryMaster />} />
-            <Route path="/billing" element={<ReimbursementClaimsPage mode="billing" />} />
+            <Route path="/billing" element={<Navigate to="/billing/reimbursement/connectivity-charges" replace />} />
+            <Route path="/billing/reimbursement" element={<Navigate to="/billing/reimbursement/connectivity-charges" replace />} />
+            <Route path="/billing/reimbursement/claim/:claimId" element={<ReimbursementClaimFormPage mode="edit" />} />
+            <Route path="/billing/reimbursement/:categorySlug" element={<ReimbursementClaimFormPage mode="category" />} />
             <Route path="/billing/status" element={<ReimbursementClaimsPage mode="status" />} />
             <Route path="/billing/invoices" element={<ReimbursementInvoicesPage />} />
             <Route path="/billing/my-action" element={<ReimbursementApprovalsPage />} />
-            <Route path="/reimbursements" element={<ReimbursementClaimsPage mode="billing" />} />
+            <Route path="/reimbursements" element={<Navigate to="/billing/reimbursement/connectivity-charges" replace />} />
             <Route path="/reimbursements/status" element={<ReimbursementClaimsPage mode="status" />} />
             <Route path="/reimbursements/approvals" element={<ReimbursementApprovalsPage />} />
             <Route path="/reimbursements/bulk" element={<ReimbursementBulkPage />} />
