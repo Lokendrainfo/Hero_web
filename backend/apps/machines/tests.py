@@ -199,3 +199,128 @@ class MachineHddMetricsApiTestCase(TestCase):
                 self.assertIn("shot_meters", s)
                 # End time must not be earlier than start time
                 self.assertGreaterEqual(s["end_time"], s["start_time"])
+
+
+class ChassisHddShotPaginationAndFallbackTests(TestCase):
+    def setUp(self):
+        from apps.common.ttl_cache import ttl_delete
+        from apps.machines.hdd_shots import (
+            CACHE_KEY, CACHE_STALE_KEY,
+            DAILY_METRICS_CACHE_KEY, DAILY_METRICS_STALE_KEY,
+            RAW_TASKS_CACHE_KEY, RAW_TASKS_STALE_KEY,
+        )
+        for k in (
+            CACHE_KEY, CACHE_STALE_KEY,
+            DAILY_METRICS_CACHE_KEY, DAILY_METRICS_STALE_KEY,
+            RAW_TASKS_CACHE_KEY, RAW_TASKS_STALE_KEY,
+        ):
+            ttl_delete(k)
+        self.client = Client()
+        self.vendor = Vendor.objects.create(name="Test Partner Shots", code="TP-SHOTS")
+        self.machine = Machine.objects.create(
+            vendor=self.vendor,
+            name="A600 HDD (8396)",
+            serial_number="600202608396",
+            machine_chassis_no="600202608396",
+            category="HDD",
+        )
+
+    def tearDown(self):
+        from apps.common.ttl_cache import ttl_delete
+        from apps.machines.hdd_shots import (
+            CACHE_KEY, CACHE_STALE_KEY,
+            DAILY_METRICS_CACHE_KEY, DAILY_METRICS_STALE_KEY,
+            RAW_TASKS_CACHE_KEY, RAW_TASKS_STALE_KEY,
+        )
+        for k in (
+            CACHE_KEY, CACHE_STALE_KEY,
+            DAILY_METRICS_CACHE_KEY, DAILY_METRICS_STALE_KEY,
+            RAW_TASKS_CACHE_KEY, RAW_TASKS_STALE_KEY,
+        ):
+            ttl_delete(k)
+
+    def test_hdd_shots_uses_10_task_pagination_and_accepts_no_trailing_slash(self):
+        from unittest.mock import patch
+
+        sample_tasks = [
+            {
+                "id": "task-shot-1",
+                "taskExecution": {
+                    "fieldData": {
+                        "trenching": {
+                            "trenchingMachineDetails": {"machineId": "600202608396"},
+                            "hddShot": [
+                                {
+                                    "hddShotSerialNo": "S-1",
+                                    "hddStartTime": "28-12-2026 09:00:00",
+                                    "hddEndTime": "28-12-2026 10:00:00",
+                                    "tentativeShotLength": 125.5,
+                                }
+                            ],
+                        }
+                    }
+                },
+            }
+        ]
+
+        with patch("apps.machines.hdd_shots.get_user_authorized_tasks") as mock_auth_tasks:
+            mock_auth_tasks.return_value = {
+                "results": sample_tasks,
+                "totalPages": 1,
+                "totalElements": 1,
+            }
+
+            resp = self.client.get("/api/machines/hdd-shots?chassis_number=600202608396,UNKNOWN999")
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertTrue(body["success"])
+            self.assertEqual(len(body["data"]), 1)
+            self.assertEqual(body["data"][0]["hdd_shot_count"], 1)
+            self.assertEqual(body["data"][0]["hdd_shot_meters"], 125.5)
+            self.assertEqual(mock_auth_tasks.call_args.kwargs["size"], 10)
+
+            # Calling daily hdd-metrics immediately after reuses cached raw tasks without another upstream fetch
+            resp_daily = self.client.get("/api/machines/hdd-metrics?chassis_number=600202608396")
+            self.assertEqual(resp_daily.status_code, 200)
+            self.assertEqual(mock_auth_tasks.call_count, 1)
+            self.assertEqual(resp_daily.json()["data"][0]["hdd_shot_meters"], 125.5)
+
+    def test_hdd_shots_serves_stale_cache_on_rate_limit(self):
+        from unittest.mock import patch
+        from apps.common.ttl_cache import ttl_delete
+        from apps.integrations.exceptions import IlyncRateLimitException
+        from apps.machines.hdd_shots import CACHE_KEY
+
+        sample_tasks = [
+            {
+                "id": "task-shot-stale",
+                "taskExecution": {
+                    "fieldData": {
+                        "trenching": {
+                            "trenchingMachineDetails": {"machineId": "600202608396"},
+                            "hddShot": [
+                                {
+                                    "hddShotSerialNo": "S-2",
+                                    "hddStartTime": "28-12-2026 11:00:00",
+                                    "hddEndTime": "28-12-2026 12:00:00",
+                                    "tentativeShotLength": 90.0,
+                                }
+                            ],
+                        }
+                    }
+                },
+            }
+        ]
+
+        with patch("apps.machines.hdd_shots.get_user_authorized_tasks") as mock_auth_tasks:
+            mock_auth_tasks.return_value = {"results": sample_tasks, "totalPages": 1}
+            resp1 = self.client.get("/api/machines/hdd-shots?chassis_number=600202608396")
+            self.assertEqual(resp1.status_code, 200)
+            self.assertEqual(resp1.json()["data"][0]["hdd_shot_meters"], 90.0)
+
+        # Simulate fresh cache expiry + rate-limit on refresh -> stale summary still returns 90.0m cleanly
+        ttl_delete(CACHE_KEY)
+        with patch("apps.machines.hdd_shots.get_user_authorized_tasks", side_effect=IlyncRateLimitException("rate limit")):
+            resp2 = self.client.get("/api/machines/hdd-shots?chassis_number=600202608396&refresh=true")
+            self.assertEqual(resp2.status_code, 200)
+            self.assertEqual(resp2.json()["data"][0]["hdd_shot_meters"], 90.0)

@@ -2,14 +2,106 @@ import logging
 import re
 from datetime import datetime
 
-from apps.common.ttl_cache import ttl_get, ttl_set
+from apps.common.ttl_cache import (
+    shared_ttl_get,
+    shared_ttl_set,
+    ttl_get,
+    ttl_set,
+)
 from apps.common.task_scope import get_user_authorized_tasks
+from apps.integrations.exceptions import IlyncRateLimitException
 from apps.machines.models import Machine
 
 logger = logging.getLogger(__name__)
 
 CACHE_KEY = "hdd_machine_chassis_shot_summary_v2"
-CACHE_TTL = 120  # 2 minutes cache for sub-10ms response times
+CACHE_STALE_KEY = f"{CACHE_KEY}:stale"
+CACHE_TTL = 300  # 5 minutes shared cache across workers
+
+RAW_TASKS_CACHE_KEY = "hdd_chassis_raw_trenching_tasks_v1"
+RAW_TASKS_STALE_KEY = f"{RAW_TASKS_CACHE_KEY}:stale"
+RAW_TASKS_CACHE_TTL = 300
+
+
+def _fetch_all_trenching_tasks_paginated(force_refresh=False):
+    """
+    Fetch authorized FIBER_TRENCHING_DUCTING_TASK hierarchy using 10-task pagination,
+    sharing results across workers via FileBasedCache and falling back to stale cache
+    on rate limits or upstream failures (never removing rate limits).
+    Returns (tasks_list, used_stale_or_rate_limited).
+    """
+    if not force_refresh:
+        cached = shared_ttl_get(RAW_TASKS_CACHE_KEY) or ttl_get(RAW_TASKS_CACHE_KEY)
+        if isinstance(cached, list) and cached:
+            return cached, False
+
+    all_tasks = []
+    seen_ids = set()
+    rate_limited = False
+    had_error = False
+    page = 0
+    max_pages = 15
+
+    while page < max_pages:
+        try:
+            scoped = get_user_authorized_tasks(
+                user=None,
+                task_type='FIBER_TRENCHING_DUCTING_TASK',
+                page=page,
+                size=10,
+                expand_hierarchy=True,
+                include_telemetry=True,
+            )
+        except IlyncRateLimitException as exc:
+            logger.warning("[hdd_shots] Rate limit reached at page=%d: %s", page, exc)
+            rate_limited = True
+            had_error = True
+            break
+        except Exception as exc:
+            logger.error("[hdd_shots] Error fetching tasks at page=%d: %s", page, exc)
+            had_error = True
+            break
+
+        results = scoped.get('results', []) if isinstance(scoped, dict) else []
+        total_pages = scoped.get('totalPages', scoped.get('total_pages')) if isinstance(scoped, dict) else None
+
+        if not results:
+            break
+
+        for t in results:
+            if not isinstance(t, dict):
+                continue
+            tid = str(t.get('id') or t.get('taskCode') or '')
+            if tid and tid in seen_ids:
+                continue
+            if tid:
+                seen_ids.add(tid)
+            all_tasks.append(t)
+
+        if total_pages is not None:
+            try:
+                if page + 1 >= int(total_pages):
+                    break
+            except (TypeError, ValueError):
+                pass
+        else:
+            break
+
+        page += 1
+
+    if rate_limited or (had_error and not all_tasks):
+        stale = shared_ttl_get(RAW_TASKS_STALE_KEY) or ttl_get(RAW_TASKS_STALE_KEY)
+        if isinstance(stale, list) and len(stale) >= len(all_tasks) and stale:
+            return stale, True
+        return all_tasks, True
+
+    if all_tasks and not had_error:
+        shared_ttl_set(RAW_TASKS_CACHE_KEY, all_tasks, ttl_seconds=RAW_TASKS_CACHE_TTL)
+        shared_ttl_set(RAW_TASKS_STALE_KEY, all_tasks, ttl_seconds=86400)
+        ttl_set(RAW_TASKS_CACHE_KEY, all_tasks, ttl_seconds=RAW_TASKS_CACHE_TTL)
+        ttl_set(RAW_TASKS_STALE_KEY, all_tasks, ttl_seconds=86400)
+
+    return all_tasks, had_error
 
 
 def parse_timestamp_to_iso(dt_val):
@@ -193,7 +285,7 @@ def build_all_chassis_hdd_shot_summary(force_refresh=False):
     HDD shot meters, and latest timestamp mapped to machine chassis numbers.
     """
     if not force_refresh:
-        cached = ttl_get(CACHE_KEY)
+        cached = shared_ttl_get(CACHE_KEY) or ttl_get(CACHE_KEY)
         if cached is not None and isinstance(cached, dict):
             return cached
 
@@ -228,20 +320,12 @@ def build_all_chassis_hdd_shot_summary(force_refresh=False):
             "_raw_keys": raw_keys
         }
 
-    # Fetch all authorized tasks with telemetry from iLync / execution endpoints
-    try:
-        scoped = get_user_authorized_tasks(
-            user=None,
-            task_type='FIBER_TRENCHING_DUCTING_TASK',
-            page=0,
-            size=500,
-            expand_hierarchy=True,
-            include_telemetry=True
-        )
-        tasks = scoped.get('results', []) if isinstance(scoped, dict) else []
-    except Exception as exc:
-        logger.error("[build_all_chassis_hdd_shot_summary] Error fetching tasks: %s", exc)
-        tasks = []
+    # Fetch all authorized tasks with 10-task pagination & shared cache
+    tasks, incomplete = _fetch_all_trenching_tasks_paginated(force_refresh=force_refresh)
+    if incomplete and not tasks:
+        stale_summary = shared_ttl_get(CACHE_STALE_KEY) or ttl_get(CACHE_STALE_KEY)
+        if isinstance(stale_summary, dict) and stale_summary:
+            return stale_summary
 
     # Aggregate shots and meters per machine chassis number
     for t in tasks:
@@ -322,7 +406,15 @@ def build_all_chassis_hdd_shot_summary(force_refresh=False):
         }
         final_dict[k] = clean_rec
 
-    ttl_set(CACHE_KEY, final_dict, ttl_seconds=CACHE_TTL)
+    if not incomplete and tasks:
+        shared_ttl_set(CACHE_KEY, final_dict, ttl_seconds=CACHE_TTL)
+        shared_ttl_set(CACHE_STALE_KEY, final_dict, ttl_seconds=86400)
+        ttl_set(CACHE_KEY, final_dict, ttl_seconds=CACHE_TTL)
+        ttl_set(CACHE_STALE_KEY, final_dict, ttl_seconds=86400)
+    else:
+        stale_summary = shared_ttl_get(CACHE_STALE_KEY) or ttl_get(CACHE_STALE_KEY)
+        if isinstance(stale_summary, dict) and stale_summary:
+            return stale_summary
     return final_dict
 
 
@@ -410,7 +502,8 @@ def get_chassis_hdd_shot_data(chassis_query=None, machine_id=None, force_refresh
 
 
 DAILY_METRICS_CACHE_KEY = "hdd_machine_chassis_daily_metrics_v3"
-DAILY_METRICS_CACHE_TTL = 120  # 2 minutes TTL
+DAILY_METRICS_STALE_KEY = f"{DAILY_METRICS_CACHE_KEY}:stale"
+DAILY_METRICS_CACHE_TTL = 300  # 5 minutes shared TTL
 
 
 def parse_date_to_ymd(dt_val):
@@ -583,7 +676,7 @@ def build_all_chassis_daily_hdd_metrics(force_refresh=False):
     mapped to machine chassis numbers from execution telemetry tasks.
     """
     if not force_refresh:
-        cached = ttl_get(DAILY_METRICS_CACHE_KEY)
+        cached = shared_ttl_get(DAILY_METRICS_CACHE_KEY) or ttl_get(DAILY_METRICS_CACHE_KEY)
         if cached is not None and isinstance(cached, tuple) and len(cached) == 2:
             return cached
 
@@ -607,20 +700,12 @@ def build_all_chassis_daily_hdd_metrics(force_refresh=False):
         for k in info["keys"]:
             known_fleet[k] = info
 
-    # Fetch all authorized tasks with telemetry
-    try:
-        scoped = get_user_authorized_tasks(
-            user=None,
-            task_type='FIBER_TRENCHING_DUCTING_TASK',
-            page=0,
-            size=500,
-            expand_hierarchy=True,
-            include_telemetry=True
-        )
-        tasks = scoped.get('results', []) if isinstance(scoped, dict) else []
-    except Exception as exc:
-        logger.error("[build_all_chassis_daily_hdd_metrics] Error fetching tasks: %s", exc)
-        tasks = []
+    # Fetch all authorized tasks with 10-task pagination & shared cache
+    tasks, incomplete = _fetch_all_trenching_tasks_paginated(force_refresh=force_refresh)
+    if incomplete and not tasks:
+        stale_metrics = shared_ttl_get(DAILY_METRICS_STALE_KEY) or ttl_get(DAILY_METRICS_STALE_KEY)
+        if isinstance(stale_metrics, tuple) and len(stale_metrics) == 2:
+            return stale_metrics
 
     daily_map = defaultdict(lambda: defaultdict(lambda: {"count": 0, "meters": 0.0, "shots": []}))
     canonical_chassis_info = {}
@@ -727,7 +812,15 @@ def build_all_chassis_daily_hdd_metrics(force_refresh=False):
         formatted_chassis_records[canon_chassis] = rec_list
 
     cache_val = (formatted_chassis_records, known_fleet)
-    ttl_set(DAILY_METRICS_CACHE_KEY, cache_val, ttl_seconds=DAILY_METRICS_CACHE_TTL)
+    if not incomplete and formatted_chassis_records:
+        shared_ttl_set(DAILY_METRICS_CACHE_KEY, cache_val, ttl_seconds=DAILY_METRICS_CACHE_TTL)
+        shared_ttl_set(DAILY_METRICS_STALE_KEY, cache_val, ttl_seconds=86400)
+        ttl_set(DAILY_METRICS_CACHE_KEY, cache_val, ttl_seconds=DAILY_METRICS_CACHE_TTL)
+        ttl_set(DAILY_METRICS_STALE_KEY, cache_val, ttl_seconds=86400)
+    elif incomplete:
+        stale_metrics = shared_ttl_get(DAILY_METRICS_STALE_KEY) or ttl_get(DAILY_METRICS_STALE_KEY)
+        if isinstance(stale_metrics, tuple) and len(stale_metrics) == 2 and stale_metrics[0]:
+            return stale_metrics
     return cache_val
 
 

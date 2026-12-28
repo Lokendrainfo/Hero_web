@@ -13,10 +13,10 @@ urlpatterns = [
     re_path(r'^chassis-hdd-metrics/(?P<chassis_number>[^/]+)/?$', MachineHddMetricsDayWiseView.as_view(), name='machine_chassis_hdd_metrics_detail'),
 
 
-    # Machine Chassis Number-Wise HDD Shot Count and Shot Meters API (Cumulative Summary)
-    path('chassis-hdd-shots/', MachineChassisHddShotSummaryView.as_view(), name='machine_chassis_hdd_shots'),
-    path('chassis-hdd-shots/<str:chassis_number>/', MachineChassisHddShotSummaryView.as_view(), name='machine_chassis_hdd_shots_detail'),
-    path('hdd-shots/', MachineChassisHddShotSummaryView.as_view(), name='machine_hdd_shots'),
-    path('hdd-shots/<str:chassis_number>/', MachineChassisHddShotSummaryView.as_view(), name='machine_hdd_shots_detail'),
+    # Machine Chassis Number-Wise HDD Shot Count and Shot Meters API (Cumulative Summary, with or without trailing slash)
+    re_path(r'^chassis-hdd-shots/?$', MachineChassisHddShotSummaryView.as_view(), name='machine_chassis_hdd_shots'),
+    re_path(r'^chassis-hdd-shots/(?P<chassis_number>[^/]+)/?$', MachineChassisHddShotSummaryView.as_view(), name='machine_chassis_hdd_shots_detail'),
+    re_path(r'^hdd-shots/?$', MachineChassisHddShotSummaryView.as_view(), name='machine_hdd_shots'),
+    re_path(r'^hdd-shots/(?P<chassis_number>[^/]+)/?$', MachineChassisHddShotSummaryView.as_view(), name='machine_hdd_shots_detail'),
 ] + router.urls
 

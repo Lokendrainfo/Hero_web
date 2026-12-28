@@ -1,4 +1,4 @@
-from django.urls import path
+from django.urls import path, re_path
 from .views import (
     IlyncVendorListView,
     IlyncVendorDetailView,
@@ -66,10 +66,10 @@ urlpatterns = [
     path('fiberforce/live-params/', FiberForceLiveParamCatalogView.as_view(), name='fiberforce_live_params_catalog'),
     path('fiberforce/live/', FiberForceLiveTelemetryView.as_view(), name='fiberforce_live_telemetry'),
     path('fiberforce/machines/live/', FiberForceLiveTelemetryView.as_view(), name='fiberforce_machines_live'),
-    path('chassis-hdd-shots/', MachineChassisHddShotSummaryView.as_view(), name='ilync_chassis_hdd_shots'),
-    path('chassis-hdd-shots/<str:chassis_number>/', MachineChassisHddShotSummaryView.as_view(), name='ilync_chassis_hdd_shots_detail'),
-    path('hdd-metrics/', MachineHddMetricsDayWiseView.as_view(), name='ilync_hdd_metrics'),
-    path('hdd-metrics/<str:chassis_number>/', MachineHddMetricsDayWiseView.as_view(), name='ilync_hdd_metrics_detail'),
+    re_path(r'^chassis-hdd-shots/?$', MachineChassisHddShotSummaryView.as_view(), name='ilync_chassis_hdd_shots'),
+    re_path(r'^chassis-hdd-shots/(?P<chassis_number>[^/]+)/?$', MachineChassisHddShotSummaryView.as_view(), name='ilync_chassis_hdd_shots_detail'),
+    re_path(r'^hdd-metrics/?$', MachineHddMetricsDayWiseView.as_view(), name='ilync_hdd_metrics'),
+    re_path(r'^hdd-metrics/(?P<chassis_number>[^/]+)/?$', MachineHddMetricsDayWiseView.as_view(), name='ilync_hdd_metrics_detail'),
 
     # Read-Only iLance / NetInfra Attendance Integration
     path('attendance/', IlyncAttendanceListView.as_view(), name='ilync_attendance_list'),
