@@ -1,3 +1,5 @@
+import sys
+import threading
 import time
 import logging
 import requests
@@ -14,6 +16,109 @@ from .exceptions import (
 
 logger = logging.getLogger(__name__)
 
+_CONCURRENCY_LOCK = threading.Lock()
+_CONCURRENCY_SEMAPHORE = None
+_CONCURRENCY_LIMIT = None
+
+
+def _get_concurrency_semaphore():
+    global _CONCURRENCY_SEMAPHORE, _CONCURRENCY_LIMIT
+    target = max(1, int(getattr(settings, 'ILYNC_MAX_CONCURRENT_REQUESTS', 8) or 8))
+    if _CONCURRENCY_SEMAPHORE is None or _CONCURRENCY_LIMIT != target:
+        with _CONCURRENCY_LOCK:
+            if _CONCURRENCY_SEMAPHORE is None or _CONCURRENCY_LIMIT != target:
+                _CONCURRENCY_SEMAPHORE = threading.BoundedSemaphore(target)
+                _CONCURRENCY_LIMIT = target
+    return _CONCURRENCY_SEMAPHORE
+
+
+def _classify_endpoint_bucket(endpoint):
+    ep = str(endpoint or '').strip().lstrip('/').lower()
+    if ep.startswith('api/users'):
+        return 'users', int(getattr(settings, 'ILYNC_MAX_USER_CALLS_PER_MINUTE', 30) or 30)
+    if ep.startswith('api/vendor'):
+        return 'vendor', int(getattr(settings, 'ILYNC_MAX_VENDOR_CALLS_PER_MINUTE', 30) or 30)
+    if ep.startswith('api/task-executions'):
+        return 'task_exec', int(getattr(settings, 'ILYNC_MAX_EXECUTION_CALLS_PER_MINUTE', 60) or 60)
+    return None, 0
+
+
+def _rate_limits_enabled():
+    is_testing = 'test' in sys.argv or bool(getattr(settings, 'TESTING', False))
+    if is_testing and not getattr(settings, 'ILYNC_RATE_LIMIT_IN_TESTS', False):
+        return False
+    return True
+
+
+def enforce_ilync_call_limit(endpoint):
+    """
+    Enforces global per-minute / per-hour / per-day caps, per-endpoint minute caps,
+    and upstream 429 cooldown backoff before making any NetInfra HTTP request.
+    """
+    if not _rate_limits_enabled():
+        return
+
+    from apps.common.ttl_cache import shared_rate_limit_consume, shared_ttl_get, ttl_get
+
+    if shared_ttl_get('ilync:rl:backoff') or ttl_get('ilync:rl:backoff'):
+        logger.warning("[ILYNC_CALL_LIMIT] Blocked %s: upstream 429 cooldown active", endpoint)
+        raise IlyncRateLimitException(message="NetInfra API cooldown active after rate limit")
+
+    checks = [
+        ('global_min', int(getattr(settings, 'ILYNC_MAX_CALLS_PER_MINUTE', 120) or 120), 60),
+        ('global_hour', int(getattr(settings, 'ILYNC_MAX_CALLS_PER_HOUR', 1500) or 1500), 3600),
+        ('global_day', int(getattr(settings, 'ILYNC_MAX_CALLS_PER_DAY', 10000) or 10000), 86400),
+    ]
+    cat_name, cat_limit = _classify_endpoint_bucket(endpoint)
+    if cat_name and cat_limit > 0:
+        checks.append((f'ep_{cat_name}_min', cat_limit, 60))
+
+    now_ts = time.time()
+    for bucket_name, cap, window in checks:
+        allowed, cur, limit = shared_rate_limit_consume(bucket_name, cap, window, now_ts=now_ts)
+        if not allowed:
+            logger.warning(
+                "[ILYNC_CALL_LIMIT] Blocked %s: bucket=%s count=%s limit=%s window=%ss",
+                endpoint,
+                bucket_name,
+                cur,
+                limit,
+                window,
+            )
+            raise IlyncRateLimitException(
+                message=f"NetInfra API call limit reached ({bucket_name}: {limit}/{window}s)"
+            )
+
+
+def is_valid_ilync_object_id(value):
+    """
+    Returns True if value looks like a genuine remote iLync / NetInfra ID
+    (never empty, sentinel string, or short local integer DB PK like '17' or '22').
+    """
+    if value is None:
+        return False
+    text = str(value).strip()
+    if not text or text.lower() in ('none', 'null', 'undefined', 'all'):
+        return False
+    if text.isdigit() and len(text) < 12:
+        return False
+    return True
+
+
+def _cache_enabled_for_request(request=None):
+    is_testing = 'test' in sys.argv or bool(getattr(settings, 'TESTING', False))
+    if is_testing and not getattr(settings, 'ILYNC_CLIENT_CACHE_IN_TESTS', False):
+        return False
+    if request is not None:
+        q_params = getattr(request, 'query_params', getattr(request, 'GET', {}))
+        if (
+            str(q_params.get('refresh', '')).lower() in ('1', 'true')
+            or str(q_params.get('nocache', '')).lower() in ('1', 'true')
+        ):
+            return False
+    return True
+
+
 class IlyncClient:
     def __init__(self, timeout=(5.0, 15.0), request=None):
         self.base_url = IlyncAuthManager.get_base_url().rstrip('/')
@@ -25,21 +130,24 @@ class IlyncClient:
         self.request = request
 
     def _request(self, method, endpoint, params=None, data=None, json=None, headers=None, timeout=None, _is_retry=False):
+        enforce_ilync_call_limit(endpoint)
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         req_headers = IlyncAuthManager.apply_auth_headers(headers)
         eff_timeout = timeout if timeout is not None else self.timeout
+        sem = _get_concurrency_semaphore()
 
         start_time = time.time()
         try:
-            response = self.session.request(
-                method=method.upper(),
-                url=url,
-                params=params,
-                data=data,
-                json=json,
-                headers=req_headers,
-                timeout=eff_timeout
-            )
+            with sem:
+                response = self.session.request(
+                    method=method.upper(),
+                    url=url,
+                    params=params,
+                    data=data,
+                    json=json,
+                    headers=req_headers,
+                    timeout=eff_timeout
+                )
             duration = round((time.time() - start_time) * 1000, 2)
             
             # SAFE LOGGING: NEVER LOG AUTHORIZATION HEADERS OR TOKENS
@@ -89,6 +197,20 @@ class IlyncClient:
         elif status_code == 404:
             raise IlyncNotFoundException(message=f"ILYNC resource not found at {endpoint}")
         elif status_code == 429:
+            retry_after_raw = None
+            try:
+                retry_after_raw = (getattr(response, 'headers', {}) or {}).get('Retry-After')
+            except Exception:
+                retry_after_raw = None
+            try:
+                cooldown = int(float(retry_after_raw)) if retry_after_raw else int(getattr(settings, 'ILYNC_429_COOLDOWN_SECONDS', 60) or 60)
+            except (TypeError, ValueError):
+                cooldown = int(getattr(settings, 'ILYNC_429_COOLDOWN_SECONDS', 60) or 60)
+            cooldown = max(10, min(cooldown, 300))
+            if _rate_limits_enabled():
+                from apps.common.ttl_cache import shared_ttl_set, ttl_set
+                ttl_set('ilync:rl:backoff', True, ttl_seconds=cooldown)
+                shared_ttl_set('ilync:rl:backoff', True, ttl_seconds=cooldown)
             raise IlyncRateLimitException()
         else:
             try:
@@ -118,9 +240,18 @@ class IlyncClient:
 
     # Standard Upstream Endpoints
     def get_vendors(self, page=0, size=10, search=None):
+        use_cache = _cache_enabled_for_request(self.request) and not search and page == 0
+        if use_cache:
+            from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set
+            cached_list = shared_ttl_get("ilync:vendor_list_raw")
+            if cached_list is not None:
+                return cached_list
         try:
             res = self.get("api/vendor/list")
             if isinstance(res, dict) and res.get('success'):
+                if use_cache:
+                    from apps.common.ttl_cache import shared_ttl_set
+                    shared_ttl_set("ilync:vendor_list_raw", res, ttl_seconds=300)
                 return res
         except Exception:
             pass
@@ -130,7 +261,32 @@ class IlyncClient:
         return self.get("api/vendor", params=params)
 
     def get_vendor_by_id(self, vendor_id):
-        return self.get(f"api/vendor/{vendor_id}")
+        if not is_valid_ilync_object_id(vendor_id):
+            logger.debug("Skipping invalid/local numeric vendor_id for iLync lookup: %r", vendor_id)
+            raise IlyncNotFoundException(message=f"Invalid/local vendor id skipped: {vendor_id}")
+
+        clean_vid = str(vendor_id).strip()
+        use_cache = _cache_enabled_for_request(self.request)
+        cache_key = f"ilync:vendor_detail:{clean_vid}"
+        if use_cache:
+            from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set
+            cached = shared_ttl_get(cache_key)
+            if cached is not None:
+                if isinstance(cached, dict) and cached.get('_not_found'):
+                    raise IlyncNotFoundException(message=f"ILYNC resource not found at api/vendor/{clean_vid}")
+                return cached
+
+        try:
+            res = self.get(f"api/vendor/{clean_vid}")
+            if use_cache and isinstance(res, dict) and res.get('success'):
+                from apps.common.ttl_cache import shared_ttl_set
+                shared_ttl_set(cache_key, res, ttl_seconds=300)
+            return res
+        except IlyncNotFoundException:
+            if use_cache:
+                from apps.common.ttl_cache import shared_ttl_set
+                shared_ttl_set(cache_key, {'_not_found': True}, ttl_seconds=3600)
+            raise
 
     def get_vendor_by_user_id(self, user_id):
         return self.get(f"api/vendor/user/{user_id}")
@@ -139,7 +295,9 @@ class IlyncClient:
         return self.get(f"api/tasks/{task_id}")
 
     def get_tasks_by_vendor(self, external_vendor_id):
-        return self.get(f"api/tasks/by-vendor/{external_vendor_id}")
+        if not is_valid_ilync_object_id(external_vendor_id):
+            raise IlyncNotFoundException(message=f"Invalid/local vendor id skipped: {external_vendor_id}")
+        return self.get(f"api/tasks/by-vendor/{str(external_vendor_id).strip()}")
 
     def get_task_detail(self, task_id):
         return self.get_task_by_id(task_id)
@@ -148,9 +306,34 @@ class IlyncClient:
         return self.get(f"api/tasks/{task_id}/children")
 
     def get_task_execution(self, task_id, timeout=None):
+        if not is_valid_ilync_object_id(task_id):
+            raise IlyncNotFoundException(message=f"Invalid/empty task id skipped: {task_id}")
+
+        clean_tid = str(task_id).strip()
+        use_cache = _cache_enabled_for_request(self.request)
+        cache_key = f"ilync:task_exec:{clean_tid}"
+        if use_cache:
+            from apps.common.ttl_cache import shared_ttl_get
+            cached = shared_ttl_get(cache_key)
+            if cached is not None:
+                if isinstance(cached, dict) and cached.get('_not_found'):
+                    raise IlyncNotFoundException(message=f"ILYNC resource not found at api/task-executions/{clean_tid}")
+                return cached
+
         if timeout is None:
             timeout = getattr(settings, 'ILYNC_TASK_EXECUTION_TIMEOUT', (2.0, 4.0))
-        return self.get(f"api/task-executions/{task_id}", timeout=timeout)
+        try:
+            res = self.get(f"api/task-executions/{clean_tid}", timeout=timeout)
+            if use_cache and isinstance(res, dict):
+                from apps.common.ttl_cache import shared_ttl_set
+                has_data = bool(res.get('data'))
+                shared_ttl_set(cache_key, res, ttl_seconds=300 if has_data else 600)
+            return res
+        except IlyncNotFoundException:
+            if use_cache:
+                from apps.common.ttl_cache import shared_ttl_set
+                shared_ttl_set(cache_key, {'_not_found': True}, ttl_seconds=1800)
+            raise
 
 
     def get_users(self, page=0, size=10):

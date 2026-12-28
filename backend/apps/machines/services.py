@@ -228,7 +228,7 @@ def collect_ilync_assigned_chassis(vendors):
     live_map = {}
     try:
         from apps.attendance.views import get_live_ilync_vendors
-        live_list, _ = get_live_ilync_vendors(ttl=60)
+        live_list, _ = get_live_ilync_vendors(ttl=300)
         if isinstance(live_list, list):
             for v_data in live_list:
                 if isinstance(v_data, dict):
@@ -265,9 +265,11 @@ def collect_ilync_assigned_chassis(vendors):
                 codes.add(item.strip())
         return codes
 
+    from apps.integrations.ilync_client import is_valid_ilync_object_id
+
     for v_obj in vendors:
-        ext_v_id = getattr(v_obj, 'external_vendor_id', None) or getattr(v_obj, 'id', None)
-        if not ext_v_id:
+        ext_v_id = getattr(v_obj, 'external_vendor_id', None)
+        if not is_valid_ilync_object_id(ext_v_id):
             continue
         ext_v_str = str(ext_v_id).strip()
         if ext_v_str in live_map:
@@ -285,11 +287,11 @@ def collect_ilync_assigned_chassis(vendors):
         return assigned
 
     def _one(v_obj):
-        ext_v_id = getattr(v_obj, 'external_vendor_id', None) or getattr(v_obj, 'id', None)
-        if not ext_v_id:
+        ext_v_id = getattr(v_obj, 'external_vendor_id', None)
+        if not is_valid_ilync_object_id(ext_v_id):
             return set()
         try:
-            live_res = IlyncClient(timeout=(3.0, 8.0)).get_vendor_by_id(ext_v_id)
+            live_res = IlyncClient(timeout=(3.0, 8.0)).get_vendor_by_id(str(ext_v_id).strip())
         except Exception:
             return set()
         payload = (

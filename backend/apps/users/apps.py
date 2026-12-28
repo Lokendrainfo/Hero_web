@@ -1,9 +1,9 @@
 import os
-import threading
 import logging
 from django.apps import AppConfig
 
 logger = logging.getLogger(__name__)
+
 
 class UsersConfig(AppConfig):
     default_auto_field = 'django.db.models.BigAutoField'
@@ -14,7 +14,13 @@ class UsersConfig(AppConfig):
         if 'test' in sys.argv:
             return
 
-        # Prevent running twice during Django autoreload in development
+        # Disabled by default to prevent multi-worker / management-command polling storms
+        # against NetInfra GET /api/users & /api/users/id/{id}. Trigger user sync on-demand
+        # via POST /api/v1/users/sync/ or opt-in explicitly with ENABLE_ILYNC_BACKGROUND_USER_SYNC=true.
+        if os.environ.get('ENABLE_ILYNC_BACKGROUND_USER_SYNC', '').strip().lower() not in ('1', 'true', 'yes'):
+            return
+
+        import threading
         if os.environ.get('RUN_MAIN') != 'true' and os.environ.get('SERVER_GATEWAY_INTERFACE') is not None:
             return
 
@@ -31,9 +37,7 @@ class UsersConfig(AppConfig):
                     )
                 except Exception as e:
                     logger.warning("Background user sync skipped or failed: %s", e)
-                # Sleep for 5 minutes before next background sync cycle
-                time.sleep(300)
+                time.sleep(3600)
 
-        # Run background sync in a daemon thread
         thread = threading.Thread(target=run_background_user_sync, daemon=True)
         thread.start()

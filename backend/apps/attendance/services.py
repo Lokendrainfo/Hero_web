@@ -79,7 +79,7 @@ def auto_store_unmarked_records(target_date=None):
 
     from apps.vendors.models import Vendor
     from apps.users.models import User
-    from apps.integrations.ilync_client import IlyncClient
+    from apps.integrations.ilync_client import IlyncClient, is_valid_ilync_object_id
 
     active_vendors = list(Vendor.objects.filter(is_active=True))
     client = IlyncClient(timeout=(3.0, 8.0))
@@ -88,7 +88,9 @@ def auto_store_unmarked_records(target_date=None):
     fallback_admin = User.objects.filter(is_superuser=True).first() or User.objects.filter(role='ADMIN').first()
 
     for v_obj in active_vendors:
-        ext_v_id = str(v_obj.external_vendor_id or v_obj.id).strip()
+        ext_v_id = str(getattr(v_obj, 'external_vendor_id', None) or '').strip()
+        if not is_valid_ilync_object_id(ext_v_id):
+            continue
         v_payload = {}
         try:
             live_res = client.get_vendor_by_id(ext_v_id)

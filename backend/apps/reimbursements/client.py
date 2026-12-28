@@ -13,6 +13,7 @@ from apps.integrations.exceptions import (
     IlyncTimeoutException,
 )
 from apps.integrations.ilync_auth import IlyncAuthManager
+from apps.integrations.ilync_client import enforce_ilync_call_limit
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,7 @@ class NetInfraBillingClient:
         """
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         is_multipart = files is not None
+        enforce_ilync_call_limit(endpoint)
         headers = self._build_headers(is_multipart=is_multipart)
         eff_timeout = timeout or self.timeout
 

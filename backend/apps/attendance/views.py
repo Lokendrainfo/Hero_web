@@ -22,17 +22,20 @@ from django.core.files.base import ContentFile
 from django.core.cache import cache
 from apps.integrations.ilync_client import IlyncClient
 
-def get_live_ilync_vendors(use_cache=True, ttl=10, force_refresh=False):
+def get_live_ilync_vendors(use_cache=True, ttl=300, force_refresh=False):
     """
     Fetches the comprehensive list of all active vendors, machines, and users
     from iLync GET /api/vendor/list in a single fast call.
     Returns tuple: (vendors_list, is_fallback)
     """
+    from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set
     cache_key = "ilync_live_vendor_list"
     last_good_key = "ilync_live_vendor_list_last_good"
 
     if use_cache and not force_refresh:
-        cached = cache.get(cache_key)
+        cached = shared_ttl_get(cache_key)
+        if cached is None:
+            cached = cache.get(cache_key)
         if cached is not None and isinstance(cached, list):
             return (cached, False)
 
@@ -42,6 +45,8 @@ def get_live_ilync_vendors(use_cache=True, ttl=10, force_refresh=False):
         if res and isinstance(res, dict) and res.get('success'):
             data = res.get('data')
             if isinstance(data, list) and data:
+                shared_ttl_set(cache_key, data, ttl_seconds=ttl)
+                shared_ttl_set(last_good_key, data, ttl_seconds=86400)
                 cache.set(cache_key, data, timeout=ttl)
                 cache.set(last_good_key, data, timeout=86400)
                 return (data, False)
@@ -49,21 +54,28 @@ def get_live_ilync_vendors(use_cache=True, ttl=10, force_refresh=False):
         print(f"[AttendanceRosterSync] Failed to fetch live vendor list from iLync: {err}")
 
     # Fallback to last known good vendor list across transient errors
-    last_good = cache.get(last_good_key)
+    last_good = shared_ttl_get(last_good_key)
+    if last_good is None:
+        last_good = cache.get(last_good_key)
     if last_good is not None and isinstance(last_good, list):
         return (last_good, True)
 
     return ([], True)
 
 
-def get_vendor_ilync_detail(vendor_obj_or_ext_id, use_cache=True, ttl=10, force_refresh=False, return_status=False):
+def get_vendor_ilync_detail(vendor_obj_or_ext_id, use_cache=True, ttl=300, force_refresh=False, return_status=False):
     """
     Fetches vendor detail from iLync GET /api/vendor/{external_vendor_id}.
     Returns data dictionary (or None if unavailable/error).
-    - Caches with short TTL (default 10s) to ensure data is always fresh.
+    - Caches across workers with shared TTL (default 300s) and negative-caches 404s (3600s).
+    - Never calls iLync with local numeric DB PKs (e.g., 17, 22).
     - Preserves last known good cache across outages to prevent catastrophic user deletion during temporary API failures.
     - If return_status is True, returns tuple: (v_data, is_fallback).
     """
+    from apps.integrations.ilync_client import is_valid_ilync_object_id
+    from apps.integrations.exceptions import IlyncNotFoundException
+    from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set
+
     if not vendor_obj_or_ext_id:
         return (None, False) if return_status else None
 
@@ -72,15 +84,20 @@ def get_vendor_ilync_detail(vendor_obj_or_ext_id, use_cache=True, ttl=10, force_
     else:
         ext_v_id = str(vendor_obj_or_ext_id).strip()
 
-    if not ext_v_id:
+    if not is_valid_ilync_object_id(ext_v_id):
         return (None, False) if return_status else None
 
+    ext_v_id = str(ext_v_id).strip()
     cache_key = f"ilync_vendor_detail_{ext_v_id}"
     last_good_key = f"ilync_vendor_detail_last_good_{ext_v_id}"
 
     if use_cache and not force_refresh:
-        cached = cache.get(cache_key)
-        if cached is not None and isinstance(cached, dict):
+        cached = shared_ttl_get(cache_key)
+        if cached is None:
+            cached = cache.get(cache_key)
+        if isinstance(cached, dict):
+            if cached.get('_not_found'):
+                return (None, False) if return_status else None
             return (cached, False) if return_status else cached
 
     client = IlyncClient()
@@ -90,16 +107,25 @@ def get_vendor_ilync_detail(vendor_obj_or_ext_id, use_cache=True, ttl=10, force_
             v_data = res.get('data') if 'data' in res and isinstance(res.get('data'), dict) else res
             if isinstance(v_data, dict):
                 v_data.pop('_is_fallback', None)
+                shared_ttl_set(cache_key, v_data, ttl_seconds=ttl)
+                shared_ttl_set(last_good_key, v_data, ttl_seconds=86400)
                 cache.set(cache_key, v_data, timeout=ttl)
                 cache.set(last_good_key, v_data, timeout=86400)
                 return (v_data, False) if return_status else v_data
         elif isinstance(res, dict) and not res.get('success'):
             print(f"[AttendanceRosterSync] Vendor {ext_v_id} lookup failed from iLync: {res.get('message')}. Preserving last known roster.")
+    except IlyncNotFoundException:
+        if use_cache:
+            shared_ttl_set(cache_key, {'_not_found': True}, ttl_seconds=3600)
+            cache.set(cache_key, {'_not_found': True}, timeout=3600)
+        return (None, False) if return_status else None
     except Exception as err:
         print(f"[AttendanceRosterSync] Exception fetching vendor {ext_v_id} from iLync: {err}. Preserving last known roster.")
 
     # Fallback to last known good cache if iLync fails (timeout, 500, network error)
-    last_good = cache.get(last_good_key)
+    last_good = shared_ttl_get(last_good_key)
+    if last_good is None:
+        last_good = cache.get(last_good_key)
     if last_good is not None and isinstance(last_good, dict):
         last_good = dict(last_good)
         last_good['_is_fallback'] = True
@@ -3057,27 +3083,29 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
                 v_obj = rec.vendor or getattr(u, 'vendor', None) or get_user_vendor(u, resolve_fallback=False)
                 v_circle, v_district, v_block, v_vendor_machine = '', '', '', ''
-                if v_obj:
-                    ext_v_id = str(v_obj.external_vendor_id or v_obj.id).strip()
+                if v_obj and getattr(v_obj, 'external_vendor_id', None):
+                    ext_v_id = str(v_obj.external_vendor_id).strip()
                     if ext_v_id not in vendor_payload_cache:
                         try:
-                            live_res = client.get_vendor_by_id(ext_v_id)
-                            v_payload = live_res.get('data') if (isinstance(live_res, dict) and live_res.get('success')) else (live_res if isinstance(live_res, dict) else {})
-                            v_c = extract_geo(v_payload, ['circles', 'circle', 'circleName', 'state'])
-                            v_d = extract_geo(v_payload, ['districts', 'district', 'districtName', 'city'])
-                            v_b = extract_geo(v_payload, ['blocks', 'blockIds', 'block', 'blockName', 'tehsil'])
-                            v_macs = v_payload.get('machines') or v_payload.get('assigned_machines') or []
-                            v_mac_list = []
-                            if isinstance(v_macs, list):
-                                for m_item in v_macs:
-                                    if isinstance(m_item, dict):
-                                        m_code = str(m_item.get('machineNo') or m_item.get('name') or m_item.get('code') or '').strip()
-                                        if m_code and m_code not in v_mac_list:
-                                            v_mac_list.append(m_code)
-                                    elif isinstance(m_item, str) and m_item.strip():
-                                        v_mac_list.append(m_item.strip())
-                            v_m = ', '.join(v_mac_list)
-                            vendor_payload_cache[ext_v_id] = (v_c, v_d, v_b, v_m)
+                            v_payload = get_vendor_ilync_detail(v_obj, ttl=300) or {}
+                            if isinstance(v_payload, dict) and v_payload:
+                                v_c = extract_geo(v_payload, ['circles', 'circle', 'circleName', 'state'])
+                                v_d = extract_geo(v_payload, ['districts', 'district', 'districtName', 'city'])
+                                v_b = extract_geo(v_payload, ['blocks', 'blockIds', 'block', 'blockName', 'tehsil'])
+                                v_macs = v_payload.get('machines') or v_payload.get('assigned_machines') or []
+                                v_mac_list = []
+                                if isinstance(v_macs, list):
+                                    for m_item in v_macs:
+                                        if isinstance(m_item, dict):
+                                            m_code = str(m_item.get('machineNo') or m_item.get('name') or m_item.get('code') or '').strip()
+                                            if m_code and m_code not in v_mac_list:
+                                                v_mac_list.append(m_code)
+                                        elif isinstance(m_item, str) and m_item.strip():
+                                            v_mac_list.append(m_item.strip())
+                                v_m = ', '.join(v_mac_list)
+                                vendor_payload_cache[ext_v_id] = (v_c, v_d, v_b, v_m)
+                            else:
+                                vendor_payload_cache[ext_v_id] = ('', '', '', '')
                         except Exception:
                             vendor_payload_cache[ext_v_id] = ('', '', '', '')
                     v_circle, v_district, v_block, v_vendor_machine = vendor_payload_cache[ext_v_id]

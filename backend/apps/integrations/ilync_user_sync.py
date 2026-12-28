@@ -465,7 +465,7 @@ def enrich_users_with_details(client, user_items):
             logger.debug("[ILYNC_SYNC] Could not fetch detail for %s: %s", u_id, exc)
         return u_id, None
 
-    max_workers = min(20, max(1, len(items_to_fetch)))
+    max_workers = min(5, max(1, len(items_to_fetch)))
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             details_map = dict(executor.map(_fetch_one, items_to_fetch))
@@ -494,6 +494,18 @@ def fetch_and_sync_all_ilync_users(max_pages=100, size=100, default_role_name="V
 
     Returns SyncResult (subclass of list).
     """
+    import sys
+    from django.conf import settings
+    from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set
+
+    is_testing = 'test' in sys.argv or bool(getattr(settings, 'TESTING', False))
+    lock_key = "ilync_user_sync:recent_or_running"
+    if not is_testing:
+        if shared_ttl_get(lock_key):
+            logger.info("[ILYNC_SYNC] Skipping duplicate user sync within cooldown window.")
+            return SyncResult([], created=0, updated=0, unchanged=0, skipped=0, errors=0)
+        shared_ttl_set(lock_key, True, ttl_seconds=120)
+
     client = IlyncClient()
     synced_users = []
     created_count = 0

@@ -21,6 +21,8 @@ db.sqlite3
 db.sqlite3-journal
 media/
 staticfiles/
+backend/.ilync_shared_cache/
+.ilync_shared_cache/
 
 # Node / Vite / React
 node_modules/

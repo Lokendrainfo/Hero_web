@@ -274,9 +274,9 @@ class UserViewSet(viewsets.ModelViewSet):
                     v_obj = Vendor.objects.filter(name=str(v_identifier)).first()
 
                 # If still not found, attempt on-demand resolution from iLync
-                if not v_obj:
+                from apps.integrations.ilync_client import IlyncClient, is_valid_ilync_object_id
+                if not v_obj and is_valid_ilync_object_id(v_identifier):
                     try:
-                        from apps.integrations.ilync_client import IlyncClient
                         client = IlyncClient()
                         res = client.get_vendor_by_id(str(v_identifier))
                         v_data = res.get('data') if isinstance(res, dict) and 'data' in res else res

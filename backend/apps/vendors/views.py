@@ -227,11 +227,13 @@ class VendorViewSet(viewsets.ModelViewSet):
         ext_id = instance.external_vendor_id if (instance and instance.external_vendor_id) else pk
 
         # Fetch fresh vendor details from live ILYNC API (GET /api/vendor/<id>)
+        from apps.integrations.ilync_client import is_valid_ilync_object_id
         external_res = None
-        try:
-            external_res = client.get_vendor_by_id(ext_id)
-        except Exception as exc:
-            pass
+        if is_valid_ilync_object_id(ext_id):
+            try:
+                external_res = client.get_vendor_by_id(ext_id)
+            except Exception as exc:
+                pass
 
         external_vendor = {}
         if isinstance(external_res, dict):

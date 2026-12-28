@@ -63,9 +63,9 @@ class VendorRelatedField(serializers.PrimaryKeyRelatedField):
             ).first()
 
         # If not found, attempt on-demand resolution from iLync
-        if not v_obj:
+        from apps.integrations.ilync_client import IlyncClient, is_valid_ilync_object_id
+        if not v_obj and is_valid_ilync_object_id(val_str):
             try:
-                from apps.integrations.ilync_client import IlyncClient
                 client = IlyncClient()
                 res = client.get_vendor_by_id(val_str)
                 v_data = res.get('data') if isinstance(res, dict) and 'data' in res else res

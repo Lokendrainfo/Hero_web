@@ -3,7 +3,7 @@ import calendar
 from collections import defaultdict
 from datetime import datetime, date, timedelta, timezone
 
-from apps.common.ttl_cache import ttl_get, ttl_set
+from apps.common.ttl_cache import ttl_get, ttl_set, shared_ttl_get, shared_ttl_set
 from apps.common.task_scope import get_user_authorized_tasks
 from apps.common.vendor_scope import get_user_vendor_ids
 from apps.machines.models import Machine
@@ -1152,7 +1152,9 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
     user_id_key = getattr(user, 'id', 'all')
     cache_key = f"{CACHE_KEY_SHOTS}_{user_id_key}"
     if not force_refresh:
-        cached = ttl_get(cache_key)
+        cached = shared_ttl_get(cache_key)
+        if cached is None:
+            cached = ttl_get(cache_key)
         if cached is not None and isinstance(cached, dict):
             return cached
 
@@ -1228,23 +1230,43 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
             )
             tasks = scoped.get('results', []) if isinstance(scoped, dict) else []
         else:
-            # Parallel fetch execution telemetry for all tasks
+            # Parallel fetch execution telemetry for segment / trenching tasks
+            from apps.integrations.exceptions import IlyncNotFoundException
+
             def fetch_exec(t):
+                if isinstance(t.get('taskExecution'), dict) and t['taskExecution']:
+                    return t
+                ttype = str(t.get('taskType') or t.get('task_type') or '').upper()
+                if ttype and ttype != 'FIBER_TRENCHING_DUCTING_TASK' and 'TRENCH' not in ttype and 'DUCT' not in ttype:
+                    return t
+                try:
+                    if int(t.get('totalSegments') or 0) > 0:
+                        return t
+                except (TypeError, ValueError):
+                    pass
+
                 tid = t.get('id')
+                if not tid:
+                    return t
                 exec_cache_key = f"task_exec:{tid}"
-                cached_exec = ttl_get(exec_cache_key)
+                cached_exec = shared_ttl_get(exec_cache_key)
                 if cached_exec is not None:
-                    if isinstance(cached_exec, dict) and not cached_exec.get('_empty'):
+                    if isinstance(cached_exec, dict) and not (cached_exec.get('_empty') or cached_exec.get('_not_found')):
                         t['taskExecution'] = cached_exec
                     return t
                 try:
                     e_res = client.get_task_execution(tid, timeout=(2.0, 4.0))
                     if isinstance(e_res, dict) and e_res.get('success'):
-                        edata = e_res.get('data', {})
-                        ttl_set(exec_cache_key, edata, ttl_seconds=600)
-                        t['taskExecution'] = edata
+                        edata = e_res.get('data') or {}
+                        if isinstance(edata, dict) and edata:
+                            shared_ttl_set(exec_cache_key, edata, ttl_seconds=600)
+                            t['taskExecution'] = edata
+                        else:
+                            shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
                     else:
-                        ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=300)
+                        shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
+                except IlyncNotFoundException:
+                    shared_ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=1800)
                 except Exception:
                     pass
                 return t
@@ -1650,6 +1672,7 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
     }
 
     ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
+    shared_ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
     return dataset
 
 

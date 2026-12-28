@@ -1387,8 +1387,9 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
             if not tid:
                 return
 
+            from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set
             exec_cache_key = f"task_exec:{tid}"
-            cached_exec = ttl_get(exec_cache_key)
+            cached_exec = shared_ttl_get(exec_cache_key)
             if cached_exec is not None:
                 if isinstance(cached_exec, dict) and not (cached_exec.get('_not_found') or cached_exec.get('_empty')):
                     task_obj['taskExecution'] = cached_exec
@@ -1413,7 +1414,7 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                 raw_exec = e_res.get('data') if isinstance(e_res, dict) else None
                 if raw_exec and isinstance(raw_exec, dict):
                     pruned = prune_execution_telemetry(raw_exec)
-                    ttl_set(exec_cache_key, pruned, ttl_seconds=300)
+                    shared_ttl_set(exec_cache_key, pruned, ttl_seconds=300)
                     task_obj['taskExecution'] = pruned
 
                     latest_iso = resolve_latest_task_timestamp(task_obj, pruned)
@@ -1439,9 +1440,9 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                         if tot_m > 0:
                             task_obj['coveredLengthKm'] = round(tot_m / 1000.0, 3)
                 else:
-                    ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=300)
+                    shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
             except IlyncNotFoundException:
-                ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=300)
+                shared_ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=1800)
             except Exception as exc:
                 logger.warning("[map-view-executions] Error fetching execution for tid=%s: %s", tid, type(exc).__name__)
 

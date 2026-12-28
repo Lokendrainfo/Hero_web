@@ -10,7 +10,7 @@ from apps.integrations.exceptions import IlyncTimeoutException, IlyncAPIExceptio
 from apps.integrations.ilync_client import IlyncClient
 from apps.common.vendor_scope import get_user_vendor_ids, check_vendor_access
 from apps.vendors.models import Vendor
-from apps.common.ttl_cache import ttl_get, ttl_set
+from apps.common.ttl_cache import ttl_get, ttl_set, shared_ttl_get, shared_ttl_set
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +180,7 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
     auth_cache_key = f"auth_tasks:{u_id}:{u_type}:{task_type}:{page}:{size}:{req_vendor}:{expand_hierarchy}:{include_telemetry}:{extra_tuple}"
 
     if not force_refresh:
-        cached_res = ttl_get(auth_cache_key)
+        cached_res = shared_ttl_get(auth_cache_key)
         if cached_res is not None:
             return cached_res
 
@@ -331,14 +331,14 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
                     return []
                 child_cache_key = f"task_children:{tid}"
                 if not is_testing:
-                    cached_c = ttl_get(child_cache_key)
+                    cached_c = shared_ttl_get(child_cache_key)
                     if cached_c is not None:
                         return cached_c
                 try:
                     c_res = client.get_task_children(tid)
                     c_data = c_res.get('data', []) if isinstance(c_res, dict) else []
                     if not is_testing:
-                        ttl_set(child_cache_key, c_data, ttl_seconds=600)
+                        shared_ttl_set(child_cache_key, c_data, ttl_seconds=600)
                     return c_data
                 except Exception:
                     return []
@@ -391,7 +391,7 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
 
                 exec_cache_key = f"task_exec:{tid}"
                 if not is_testing:
-                    cached_exec = ttl_get(exec_cache_key)
+                    cached_exec = shared_ttl_get(exec_cache_key)
                     if cached_exec is not None:
                         if isinstance(cached_exec, dict) and (cached_exec.get('_not_found') or cached_exec.get('_empty')):
                             return (t, None)
@@ -403,11 +403,11 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
                     elapsed_ms = round((time.time() - t0) * 1000, 2)
                     e_data = e_res.get('data') if isinstance(e_res, dict) else None
                     if not is_testing:
-                        ttl_set(exec_cache_key, e_data or {'_empty': True}, ttl_seconds=300)
+                        shared_ttl_set(exec_cache_key, e_data or {'_empty': True}, ttl_seconds=300 if e_data else 600)
                     return (t, e_data)
                 except IlyncNotFoundException:
                     if not is_testing:
-                        ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=300)
+                        shared_ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=1800)
                     return (t, None)
                 except (IlyncTimeoutException, requests.exceptions.Timeout) as exc:
                     elapsed_ms = round((time.time() - t0) * 1000, 2)

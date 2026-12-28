@@ -73,6 +73,7 @@ def _extract_chassis_from_payload(payload):
 
 def _fetch_ilync_vendor_payloads(vendors):
     from apps.attendance.views import get_live_ilync_vendors, get_vendor_ilync_detail
+    from apps.integrations.ilync_client import is_valid_ilync_object_id
 
     vendors = list(vendors or [])
     if not vendors:
@@ -80,7 +81,7 @@ def _fetch_ilync_vendor_payloads(vendors):
 
     live_map = {}
     try:
-        live_list, _ = get_live_ilync_vendors(ttl=60)
+        live_list, _ = get_live_ilync_vendors(ttl=300)
         if isinstance(live_list, list):
             for v_data in live_list:
                 if isinstance(v_data, dict):
@@ -93,8 +94,10 @@ def _fetch_ilync_vendor_payloads(vendors):
     results = []
     missing_vendors = []
     for v_obj in vendors:
-        ext_id = str(getattr(v_obj, 'external_vendor_id', None) or getattr(v_obj, 'id', None) or '').strip()
-        if ext_id and ext_id in live_map:
+        ext_id = str(getattr(v_obj, 'external_vendor_id', None) or '').strip()
+        if not is_valid_ilync_object_id(ext_id):
+            continue
+        if ext_id in live_map:
             results.append((v_obj, live_map[ext_id]))
         else:
             missing_vendors.append(v_obj)
@@ -102,7 +105,7 @@ def _fetch_ilync_vendor_payloads(vendors):
     if missing_vendors:
         def _get_one(v_obj):
             try:
-                detail = get_vendor_ilync_detail(v_obj, ttl=60) or {}
+                detail = get_vendor_ilync_detail(v_obj, ttl=300) or {}
                 return (v_obj, detail if isinstance(detail, dict) else {})
             except Exception:
                 return (v_obj, {})
@@ -443,8 +446,8 @@ class DashboardSummaryView(APIView):
 
         from apps.vendors.models import Vendor
         from apps.attendance.views import get_live_ilync_vendors
-        # Auto-sync live vendors from iLync so new vendors immediately exist in DB
-        get_live_ilync_vendors(ttl=10)
+        # Auto-sync live vendors from iLync (cached 5 min across workers)
+        get_live_ilync_vendors(ttl=300)
 
         vendor_ids = get_user_vendor_ids(user)
         v_qs = Vendor.objects.filter(is_active=True)
