@@ -998,17 +998,18 @@ class IlyncSurveyPhotoUrlsView(IlyncBaseView):
         if not isinstance(keys, list):
             return Response({"success": False, "message": "Invalid keys format, expected array of strings"}, status=status.HTTP_400_BAD_REQUEST)
 
-        cleaned_keys = [str(k).strip() for k in keys if k and str(k).strip() and not str(k).startswith('http')]
+        cleaned_keys = [str(k).strip().lstrip('/') for k in keys if k and str(k).strip() and not str(k).strip().startswith('http')]
         if not cleaned_keys:
             return success_response(data={}, message="No keys provided")
 
-        from apps.common.ttl_cache import ttl_get, ttl_set
+        from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set, ttl_get, ttl_set
+        from apps.integrations.exceptions import IlyncRateLimitException
         merged_urls = {}
         missing_keys = []
 
-        # Check in-memory TTL cache first (1 hour cache)
+        # Check cross-worker shared TTL cache first (3000s, within S3 3600s presign window)
         for k in cleaned_keys:
-            cached_url = ttl_get(f"s3_url:{k}")
+            cached_url = shared_ttl_get(f"s3_url:{k}") or ttl_get(f"s3_url:{k}")
             if cached_url:
                 merged_urls[k] = cached_url
             else:
@@ -1022,8 +1023,13 @@ class IlyncSurveyPhotoUrlsView(IlyncBaseView):
                 if isinstance(fetched, dict):
                     for k, u in fetched.items():
                         if u:
-                            ttl_set(f"s3_url:{k}", u, ttl_seconds=3600)
+                            shared_ttl_set(f"s3_url:{k}", u, ttl_seconds=3000)
+                            ttl_set(f"s3_url:{k}", u, ttl_seconds=3000)
                             merged_urls[k] = u
+            except IlyncRateLimitException as exc:
+                logger.warning("[IlyncSurveyPhotoUrlsView] Rate limit reached resolving media URLs: %s", exc)
+                if not merged_urls:
+                    raise
             except Exception as e:
                 logger.error("[IlyncSurveyPhotoUrlsView] Failed resolving media URLs: %s", e)
 

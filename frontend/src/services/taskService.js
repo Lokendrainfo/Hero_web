@@ -61,7 +61,7 @@ export const taskService = {
     return promise;
   },
 
-  getSurveyPhotoUrls: async (photoKeys) => {
+  getSurveyPhotoUrls: async (photoKeys, forceRefresh = false) => {
     if (!Array.isArray(photoKeys) || photoKeys.length === 0) {
       return { data: { data: {} } };
     }
@@ -70,7 +70,7 @@ export const taskService = {
     const cachedResult = {};
 
     photoKeys.forEach(k => {
-      if (photoUrlCache.has(k)) {
+      if (!forceRefresh && photoUrlCache.has(k)) {
         cachedResult[k] = photoUrlCache.get(k);
       } else {
         missingKeys.push(k);
@@ -87,9 +87,13 @@ export const taskService = {
       chunks.push(missingKeys.slice(i, i + CHUNK));
     }
 
+    let lastErr = null;
     try {
       const responses = await Promise.all(chunks.map((chunk) => (
-        api.post('/integrations/survey/photo-urls/', { photoKeys: chunk }).catch(() => null)
+        api.post('/integrations/survey/photo-urls/', { photoKeys: chunk }).catch((err) => {
+          lastErr = err;
+          return null;
+        })
       )));
 
       responses.forEach((res) => {
@@ -102,6 +106,10 @@ export const taskService = {
           }
         });
       });
+
+      if (Object.keys(cachedResult).length === 0 && lastErr) {
+        throw lastErr;
+      }
 
       return { data: { data: cachedResult } };
     } catch (err) {

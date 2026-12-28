@@ -57,6 +57,8 @@ export const PhotoLightbox = ({
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
   const [resolvedUrls, setResolvedUrls] = useState({});
   const [loadingMedia, setLoadingMedia] = useState(false);
+  const [mediaError, setMediaError] = useState(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
 
   if (!photos || photos.length === 0) return null;
@@ -134,10 +136,13 @@ export const PhotoLightbox = ({
   const rawSide = currentPhoto.side || currentPhoto.pitSide || currentPhoto.pitSideOfTheRoad || currentPhoto.sideOfTheRoad || currentPhoto.roadSide || '';
   const activePitSide = isPitPhoto ? formatSideDisplay(rawSide || 'Left (LHS)') : null;
 
-  const rawUrl = currentPhoto.photoUrl || currentPhoto.url || currentPhoto.src || currentPhoto.key || '';
+  const rawUrl = currentPhoto.photoUrl || currentPhoto.url || currentPhoto.src || currentPhoto.key || currentPhoto.s3Key || '';
+  const fallbackKey = currentPhoto.key || currentPhoto.s3Key || (
+    rawUrl && !rawUrl.startsWith('http://') && !rawUrl.startsWith('https://') ? rawUrl : ''
+  );
 
   const isAbsolute = rawUrl.startsWith('http://') || rawUrl.startsWith('https://');
-  const activeUrl = isAbsolute ? rawUrl : (resolvedUrls[rawUrl] || resolvedUrls[currentPhoto.key] || '');
+  const activeUrl = resolvedUrls[rawUrl] || (fallbackKey ? resolvedUrls[fallbackKey] : '') || (isAbsolute ? rawUrl : '');
 
   const isVideo = Boolean(
     currentPhoto.isVideo ||
@@ -146,32 +151,49 @@ export const PhotoLightbox = ({
     (activeUrl && activeUrl.match(/\.(mp4|mov|webm|ogg)($|\?)/i))
   );
 
-  // On-demand S3 presigned URL resolution if photo URL is a raw survey key
+  // On-demand S3 presigned URL resolution only when previewing a photo with a non-absolute survey key (or manual retry)
   useEffect(() => {
-    if (!rawUrl || isAbsolute || activeUrl) return;
+    setMediaError(null);
+    if (!rawUrl || (isAbsolute && retryNonce === 0) || (resolvedUrls[rawUrl] && retryNonce === 0)) return;
+    if (isAbsolute && !fallbackKey) return;
 
     let isMounted = true;
     setLoadingMedia(true);
-    const cleanKey = String(rawUrl).replace(/^\/+/, '');
+    const keyToResolve = String(fallbackKey || rawUrl).replace(/^\/+/, '');
+    if (!keyToResolve || keyToResolve.startsWith('http://') || keyToResolve.startsWith('https://')) {
+      setLoadingMedia(false);
+      return;
+    }
 
-    taskService.getSurveyPhotoUrls([cleanKey])
+    taskService.getSurveyPhotoUrls([keyToResolve], retryNonce > 0)
       .then(res => {
         if (!isMounted) return;
         const map = res?.data?.data || res?.data || res || {};
-        const presigned = map[cleanKey] || map[rawUrl] || map[`/${cleanKey}`];
+        const presigned = map[keyToResolve] || map[rawUrl] || map[`/${keyToResolve}`];
         if (presigned) {
-          setResolvedUrls(prev => ({ ...prev, [rawUrl]: presigned, [cleanKey]: presigned }));
+          setResolvedUrls(prev => ({
+            ...prev,
+            [rawUrl]: presigned,
+            [keyToResolve]: presigned,
+            ...(fallbackKey ? { [fallbackKey]: presigned } : {}),
+          }));
+          setMediaError(null);
+        } else {
+          setMediaError('Photo/Video unavailable or failed to load.');
         }
       })
       .catch(err => {
         console.error('[PhotoLightbox] On-demand photo resolution failed:', err);
+        if (!isMounted) return;
+        const msg = err?.response?.data?.message || err?.response?.data?.detail || err?.message;
+        setMediaError(msg || 'Photo/Video unavailable or failed to load.');
       })
       .finally(() => {
         if (isMounted) setLoadingMedia(false);
       });
 
     return () => { isMounted = false; };
-  }, [currentIndex, rawUrl, isAbsolute, activeUrl]);
+  }, [currentIndex, rawUrl, fallbackKey, isAbsolute, retryNonce]);
 
   useEffect(() => {
     if (initialIndex !== undefined && initialIndex >= 0 && initialIndex < photos.length) {
@@ -464,11 +486,12 @@ export const PhotoLightbox = ({
         {loadingMedia ? (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', color: '#38bdf8' }}>
             <LucideRefreshCw size={26} className="animate-spin" />
-            <span style={{ fontSize: '0.8rem' }}>Resolving media URL...</span>
+            <span style={{ fontSize: '0.8rem' }}>Loading photo preview...</span>
           </div>
-        ) : activeUrl ? (
+        ) : activeUrl && !mediaError ? (
           isVideo ? (
             <video
+              key={`${currentIndex}:${activeUrl}`}
               src={activeUrl}
               controls
               playsInline
@@ -483,13 +506,11 @@ export const PhotoLightbox = ({
                 borderRadius: '8px',
                 background: '#000000'
               }}
-              onError={(e) => {
-                e.target.style.display = 'none';
-                if (e.target.nextSibling) e.target.nextSibling.style.display = 'flex';
-              }}
+              onError={() => setMediaError('Video unavailable or failed to load.')}
             />
           ) : (
             <img
+              key={`${currentIndex}:${activeUrl}`}
               src={activeUrl}
               alt={currentPhoto.label || 'Survey Inspection Photo'}
               referrerPolicy="no-referrer"
@@ -508,29 +529,57 @@ export const PhotoLightbox = ({
                   e.target.src = activeUrl;
                   return;
                 }
-                e.target.style.display = 'none';
-                if (e.target.nextSibling) e.target.nextSibling.style.display = 'flex';
+                const cleanFallback = String(fallbackKey || '').replace(/^\/+/, '');
+                if (cleanFallback && !cleanFallback.startsWith('http') && !resolvedUrls[`retried:${cleanFallback}`]) {
+                  setResolvedUrls(prev => ({ ...prev, [`retried:${cleanFallback}`]: true }));
+                  setRetryNonce(n => n + 1);
+                  return;
+                }
+                setMediaError('Photo/Video unavailable or failed to load.');
               }}
             />
           )
-        ) : null}
-
-        <div
-          style={{
-            display: (!activeUrl && !loadingMedia) ? 'flex' : 'none',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: '24px',
-            background: 'rgba(30, 41, 59, 0.85)',
-            borderRadius: '12px',
-            color: '#94a3b8',
-            border: '1px dashed #475569',
-            fontSize: '0.82rem'
-          }}
-        >
-          Photo/Video unavailable or failed to load.
-        </div>
+        ) : (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '10px',
+              padding: '24px',
+              background: 'rgba(30, 41, 59, 0.85)',
+              borderRadius: '12px',
+              color: '#94a3b8',
+              border: '1px dashed #475569',
+              fontSize: '0.82rem',
+              textAlign: 'center'
+            }}
+          >
+            <span>{mediaError || 'Photo/Video unavailable or failed to load.'}</span>
+            {fallbackKey && (
+              <button
+                type="button"
+                onClick={() => setRetryNonce(n => n + 1)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  background: '#0284c7',
+                  color: '#ffffff',
+                  border: 'none',
+                  borderRadius: '6px',
+                  padding: '6px 12px',
+                  fontSize: '0.76rem',
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                <LucideRefreshCw size={13} /> Retry
+              </button>
+            )}
+          </div>
+        )}
 
         {photos.length > 1 && (
           <button

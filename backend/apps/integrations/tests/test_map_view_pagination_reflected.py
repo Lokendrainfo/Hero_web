@@ -222,3 +222,35 @@ class MapViewPaginationAndReflectedDataTests(TestCase):
         # Upstream totalElements & totalPages preserved for 10-task pagination
         self.assertEqual(scoped["totalElements"], 35)
         self.assertEqual(scoped["totalPages"], 4)
+
+    @patch("apps.integrations.ilync_client.IlyncClient.get_survey_photo_urls")
+    def test_survey_photo_urls_resolves_on_demand_and_caches(self, mock_get_photo_urls):
+        from django.test import override_settings
+        from apps.common.ttl_cache import shared_ttl_delete
+        from apps.integrations.views import IlyncSurveyPhotoUrlsView
+
+        key = "surveys/test123/depthoMeterImage-1"
+        mock_get_photo_urls.return_value = {
+            "success": True,
+            "data": {key: "https://example-s3.local/signed.jpg"},
+        }
+
+        with override_settings(ILYNC_SHARED_CACHE_IN_TESTS=True):
+            try:
+                req = self.factory.post("/api/v1/integrations/survey/photo-urls/", {"photoKeys": [f"/{key}"]}, format="json")
+                force_authenticate(req, user=self.admin_user)
+                res = IlyncSurveyPhotoUrlsView.as_view()(req)
+                self.assertEqual(res.status_code, status.HTTP_200_OK)
+                self.assertEqual(res.data["data"][key], "https://example-s3.local/signed.jpg")
+                self.assertEqual(mock_get_photo_urls.call_count, 1)
+
+                # Second preview request hits shared TTL cache without upstream call
+                req2 = self.factory.post("/api/v1/integrations/survey/photo-urls/", {"photoKeys": [key]}, format="json")
+                force_authenticate(req2, user=self.admin_user)
+                res2 = IlyncSurveyPhotoUrlsView.as_view()(req2)
+                self.assertEqual(res2.status_code, status.HTTP_200_OK)
+                self.assertEqual(res2.data["data"][key], "https://example-s3.local/signed.jpg")
+                self.assertEqual(mock_get_photo_urls.call_count, 1)
+            finally:
+                shared_ttl_delete(f"s3_url:{key}")
+                ttl_delete(f"s3_url:{key}")

@@ -1331,7 +1331,7 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
     const allDepthPhotos = (executionData.depthPoints || []).map((dp, idx) => {
       const dpPhotos = dp.photos || [];
       const photoObj = dpPhotos[0] || {};
-      const imgUrl = photoObj.photoUrl || (dp.photo && (dp.photo.photoUrl || dp.photo.url)) || photoObj.key || null;
+      const imgUrl = photoObj.photoUrl || photoObj.url || (dp.photo && (dp.photo.photoUrl || dp.photo.url || dp.photo.s3Key || dp.photo.key)) || photoObj.key || photoObj.s3Key || null;
       const dpId = dp.id || `ASH-DPT${String(dp.pointNo || idx + 1).padStart(8, '0')}`;
 
       const urlMatch = imgUrl ? String(imgUrl).match(/surveys\/([0-9a-fA-F]{24})\//) : null;
