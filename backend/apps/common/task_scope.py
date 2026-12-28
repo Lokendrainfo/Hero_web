@@ -1,12 +1,14 @@
 import re
+import math
 import time
 import logging
+import threading
 import requests
 import concurrent.futures
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from django.conf import settings
-from apps.integrations.exceptions import IlyncTimeoutException, IlyncAPIException, IlyncNotFoundException
+from apps.integrations.exceptions import IlyncTimeoutException, IlyncAPIException, IlyncNotFoundException, IlyncRateLimitException
 from apps.integrations.ilync_client import IlyncClient
 from apps.common.vendor_scope import get_user_vendor_ids, check_vendor_access
 from apps.vendors.models import Vendor
@@ -15,6 +17,63 @@ from apps.common.ttl_cache import ttl_get, ttl_set, shared_ttl_get, shared_ttl_s
 logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
+
+UNSTARTED_EXECUTION_STATUSES = {
+    'PENDING', 'NOT_STARTED', 'UNASSIGNED', 'DRAFT', 'NEW', 'OPEN', 'CREATED', 'ASSIGNED', 'CANCELLED'
+}
+ACTIVE_EXECUTION_STATUSES = {
+    'IN_PROGRESS', 'WIP', 'STARTED', 'EXECUTION_STARTED', 'COMPLETED',
+    'SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'PARTIALLY_COMPLETED', 'PARTIAL',
+    'DONE', 'PENDING_APPROVAL', 'EXECUTION_COMPLETED'
+}
+
+
+def has_reflected_execution_data(task_obj, require_explicit_activity=False):
+    """
+    Return True only when a task reflects real field execution/progress rather than an unstarted stub,
+    avoiding unnecessary /api/task-executions/{id} calls that return 404 or empty data.
+    """
+    if not isinstance(task_obj, dict):
+        return False
+
+    if isinstance(task_obj.get('taskExecution'), dict) and task_obj.get('taskExecution'):
+        return True
+    if isinstance(task_obj.get('fieldData'), dict) and task_obj.get('fieldData'):
+        return True
+    if task_obj.get('shots') or task_obj.get('pits'):
+        return True
+
+    for num_key in (
+        'coveredLengthKm', 'coveredScopeKm', 'covered_distance',
+        'progressPercentage', 'progress_percent', 'pct',
+        'executionCount', 'shotsCount', 'pitsCount',
+    ):
+        try:
+            if float(task_obj.get(num_key) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    if task_obj.get('hasExecution') or task_obj.get('executionId') or task_obj.get('lastExecutionAt'):
+        return True
+
+    status_str = str(task_obj.get('status') or task_obj.get('taskStage') or '').strip().upper()
+    if status_str in ACTIVE_EXECUTION_STATUSES:
+        return True
+    if status_str in UNSTARTED_EXECUTION_STATUSES:
+        return False
+
+    if require_explicit_activity:
+        snap = task_obj.get('assigneeSnapshot') if isinstance(task_obj.get('assigneeSnapshot'), dict) else {}
+        has_assignee = bool(
+            task_obj.get('assignedTo') or task_obj.get('userId') or task_obj.get('assigneeId')
+            or task_obj.get('assigneeName') or snap.get('userId') or snap.get('id')
+        )
+        created_ep = parse_iso_epoch(task_obj.get('createdAt'))
+        updated_ep = parse_iso_epoch(task_obj.get('updatedAt') or task_obj.get('lastModified'))
+        return bool(has_assignee and updated_ep and created_ep and (updated_ep - created_ep) > 60)
+
+    return True
 
 def parse_iso_epoch(val):
     if not val:
@@ -99,7 +158,7 @@ def safe_float(val, default=0.0):
     except (ValueError, TypeError):
         return default
 
-def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=50, extra_params=None, expand_hierarchy=None, include_telemetry=None):
+def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=10, extra_params=None, expand_hierarchy=None, include_telemetry=None):
     """
     Single source of truth for authorized task visibility across My Tasks, Dashboard, Maps, and Detail views.
     Strictly enforces role-based vendor scope, Advance User geographical scope, and Reporting Manager scope.
@@ -271,20 +330,30 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
             base_content = all_vendor_tasks
 
         total_elements = len(base_content)
-        total_pages = 1 if total_elements > 0 else 0
+        total_pages = math.ceil(total_elements / page_size) if page_size > 0 and total_elements > 0 else 0
+        start_idx = max(0, page) * page_size
+        base_content = base_content[start_idx:start_idx + page_size]
     else:
         raw_data = None
         for attempt in range(2):
             try:
                 raw_data = client.get_my_tasks(task_type=req_task_type, page=page, size=size, params=extra_params)
                 break
+            except IlyncRateLimitException as exc:
+                logger.warning("[TASK_SCOPE] get_my_tasks rate-limited: %s", exc)
+                if auth_cache_key:
+                    stale = shared_ttl_get(auth_cache_key) or ttl_get(auth_cache_key)
+                    if stale:
+                        logger.info("[TASK_SCOPE] Serving stale cached tasks after rate limit")
+                        return stale
+                raise
             except Exception as exc:
                 logger.warning("[TASK_SCOPE] get_my_tasks attempt %d failed: %s", attempt + 1, exc)
                 if attempt == 0:
                     time.sleep(0.5)
                 else:
                     if auth_cache_key:
-                        stale = ttl_get(auth_cache_key)
+                        stale = shared_ttl_get(auth_cache_key) or ttl_get(auth_cache_key)
                         if stale:
                             logger.info("[TASK_SCOPE] Serving stale cached tasks after live fetch failure")
                             return stale
@@ -321,7 +390,8 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
     if expand_hierarchy:
         exec_timeout = getattr(settings, 'ILYNC_TASK_EXECUTION_TIMEOUT', (2.0, 4.0))
         batch_timeout = getattr(settings, 'ILYNC_TASK_EXECUTION_BATCH_TIMEOUT', 15.0)
-        max_workers_cfg = getattr(settings, 'ILYNC_TASK_EXECUTION_MAX_WORKERS', 10)
+        max_workers_cfg = min(6, getattr(settings, 'ILYNC_TASK_EXECUTION_MAX_WORKERS', 6))
+        rate_limited_event = threading.Event()
 
         # Parallel fetch child task hierarchy (Levels 1 & 2)
         def fetch_children_batch(tasks_list):
@@ -329,17 +399,26 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
                 tid = t.get('id')
                 if not tid:
                     return []
+                rs = t.get('routeSnapshot') if isinstance(t.get('routeSnapshot'), dict) else {}
+                lvl = str(rs.get('level') or '').strip().upper()
+                if lvl == 'SEGMENT' or t.get('depth') == 2:
+                    return []
                 child_cache_key = f"task_children:{tid}"
                 if not is_testing:
                     cached_c = shared_ttl_get(child_cache_key)
                     if cached_c is not None:
                         return cached_c
+                if rate_limited_event.is_set():
+                    return []
                 try:
                     c_res = client.get_task_children(tid)
                     c_data = c_res.get('data', []) if isinstance(c_res, dict) else []
                     if not is_testing:
                         shared_ttl_set(child_cache_key, c_data, ttl_seconds=600)
                     return c_data
+                except IlyncRateLimitException:
+                    rate_limited_event.set()
+                    return []
                 except Exception:
                     return []
 
@@ -381,7 +460,7 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
                     or t.get('depth') == 2
                     or (t.get('totalSegments') == 0)
                     or not t.get('totalSegments')
-                )
+                ) and has_reflected_execution_data(t, require_explicit_activity=False)
             ]
 
             def fetch_exec(t):
@@ -397,6 +476,9 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
                             return (t, None)
                         return (t, cached_exec)
 
+                if rate_limited_event.is_set():
+                    return (t, None)
+
                 t0 = time.time()
                 try:
                     e_res = client.get_task_execution(tid, timeout=exec_timeout)
@@ -405,6 +487,10 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
                     if not is_testing:
                         shared_ttl_set(exec_cache_key, e_data or {'_empty': True}, ttl_seconds=300 if e_data else 600)
                     return (t, e_data)
+                except IlyncRateLimitException:
+                    rate_limited_event.set()
+                    logger.warning("[TASK_EXECUTION] Rate limit reached while fetching telemetry; halting remaining calls cleanly")
+                    return (t, None)
                 except IlyncNotFoundException:
                     if not is_testing:
                         shared_ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=1800)
@@ -813,35 +899,43 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=5
                 final_tasks.append(t)
 
         calc_tot = len(final_tasks)
+        resolved_total = int(total_elements) if total_elements is not None else calc_tot
+        resolved_pages = int(total_pages) if total_pages is not None else (
+            math.ceil(resolved_total / page_size) if page_size > 0 and resolved_total > 0 else 0
+        )
         final_payload = {
             "results": final_tasks,
             "content": final_tasks,
-            "total": calc_tot,
-            "totalElements": calc_tot,
-            "total_pages": 1 if calc_tot > 0 else 0,
-            "totalPages": 1 if calc_tot > 0 else 0,
+            "total": resolved_total,
+            "totalElements": resolved_total,
+            "total_pages": resolved_pages,
+            "totalPages": resolved_pages,
             "page": current_page,
             "currentPage": current_page,
             "pageSize": page_size
         }
-        if auth_cache_key:
-            ttl_set(auth_cache_key, final_payload, ttl_seconds=60)
+        if auth_cache_key and not is_testing:
+            shared_ttl_set(auth_cache_key, final_payload, ttl_seconds=180)
         return final_payload
 
     calc_tot = len(expanded_results)
+    resolved_total = int(total_elements) if total_elements is not None else calc_tot
+    resolved_pages = int(total_pages) if total_pages is not None else (
+        math.ceil(resolved_total / page_size) if page_size > 0 and resolved_total > 0 else 0
+    )
     final_payload = {
         "results": expanded_results,
         "content": expanded_results,
-        "total": calc_tot,
-        "totalElements": calc_tot,
-        "total_pages": 1 if calc_tot > 0 else 0,
-        "totalPages": 1 if calc_tot > 0 else 0,
+        "total": resolved_total,
+        "totalElements": resolved_total,
+        "total_pages": resolved_pages,
+        "totalPages": resolved_pages,
         "page": current_page,
         "currentPage": current_page,
         "pageSize": page_size
     }
-    if auth_cache_key:
-        ttl_set(auth_cache_key, final_payload, ttl_seconds=60)
+    if auth_cache_key and not is_testing:
+        shared_ttl_set(auth_cache_key, final_payload, ttl_seconds=180)
     return final_payload
 
 

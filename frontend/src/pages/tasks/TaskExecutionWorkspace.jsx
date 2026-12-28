@@ -16,6 +16,8 @@ export const TaskExecutionWorkspace = ({ group, category, totalCategoryCount = 0
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [page, setPage] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
 
   // Selected task in explorer
   const [selectedTaskId, setSelectedTaskId] = useState(null);
@@ -30,22 +32,28 @@ export const TaskExecutionWorkspace = ({ group, category, totalCategoryCount = 0
   const { showToast } = useToast();
   const { isAdmin } = useAuth();
 
-  const fetchExecutionTasks = async () => {
+  const fetchExecutionTasks = async (targetPage = page) => {
     setLoading(true);
     setError(null);
     try {
       const res = await taskService.getMyTasks({
         taskType: category.backendType,
-        page: 0,
-        size: 50,
+        page: targetPage,
+        size: 10,
         expand_hierarchy: true
       });
       const data = res.data?.data || res.data || res;
       const results = data.results || data.content || (Array.isArray(data) ? data : []);
+      const total = data.totalElements !== undefined ? data.totalElements : (data.total !== undefined ? data.total : results.length);
+      const pages = data.totalPages !== undefined ? data.totalPages : Math.max(1, Math.ceil(total / 10));
 
       setTasks(results);
-      if (results.length > 0 && !selectedTaskId) {
+      setPage(targetPage);
+      setTotalPages(Math.max(1, pages));
+      if (results.length > 0) {
         setSelectedTaskId(results[0].id || results[0].taskCode);
+      } else {
+        setSelectedTaskId(null);
       }
     } catch (err) {
       console.error('[ExecutionWorkspace] Error fetching tasks:', err);
@@ -56,11 +64,12 @@ export const TaskExecutionWorkspace = ({ group, category, totalCategoryCount = 0
   };
 
   useEffect(() => {
+    setPage(0);
     setSelectedTaskId(null);
     setSelectedSegment(null);
     setExplorerSearch('');
     setTasks([]);
-    fetchExecutionTasks();
+    fetchExecutionTasks(0);
   }, [category.key]);
 
   // Load child hierarchy for selected root task
@@ -203,6 +212,27 @@ export const TaskExecutionWorkspace = ({ group, category, totalCategoryCount = 0
             })
           )}
         </div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 10px', borderTop: '1px solid #e2e8f0', fontSize: '0.75rem', color: '#64748b' }}>
+          <button
+            type="button"
+            className="ilance-btn"
+            style={{ padding: '3px 8px', fontSize: '0.72rem' }}
+            disabled={page <= 0 || loading}
+            onClick={() => fetchExecutionTasks(Math.max(0, page - 1))}
+          >
+            Prev
+          </button>
+          <span>Page {page + 1} / {Math.max(1, totalPages)}</span>
+          <button
+            type="button"
+            className="ilance-btn"
+            style={{ padding: '3px 8px', fontSize: '0.72rem' }}
+            disabled={page + 1 >= totalPages || loading}
+            onClick={() => fetchExecutionTasks(page + 1)}
+          >
+            Next
+          </button>
+        </div>
       </div>
 
       {/* Main Detail Workspace */}
@@ -253,7 +283,7 @@ export const TaskExecutionWorkspace = ({ group, category, totalCategoryCount = 0
                 <button
                   type="button"
                   className="ilance-btn"
-                  onClick={fetchExecutionTasks}
+                  onClick={() => fetchExecutionTasks(page)}
                   title="Refresh execution details"
                 >
                   <LucideRefreshCw size={14} />

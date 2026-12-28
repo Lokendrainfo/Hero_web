@@ -659,14 +659,32 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
     return normalized;
   };
 
-  const resolveExecutionData = async (targetId, maxDepth = 3) => {
-    if (!targetId || maxDepth <= 0) return null;
+  const resolveExecutionData = async (targetId, maxDepth = 2, visitedIds = new Set()) => {
+    const cleanTarget = targetId ? String(targetId).trim() : '';
+    if (!cleanTarget || maxDepth <= 0 || visitedIds.has(cleanTarget)) return null;
+    visitedIds.add(cleanTarget);
+
+    const hasTaskReflectedActivity = (t) => {
+      if (!t || typeof t !== 'object') return false;
+      if (t.taskExecution || t.fieldData || t.hasExecution || t.executionId || t.lastExecutionAt) return true;
+      for (const k of ['coveredLengthKm', 'coveredScopeKm', 'covered_distance', 'progressPercentage', 'progress_percent', 'pct']) {
+        if (Number(t[k] || 0) > 0) return true;
+      }
+      const st = String(t.status || t.taskStage || '').trim().toUpperCase();
+      if (['IN_PROGRESS', 'WIP', 'STARTED', 'EXECUTION_STARTED', 'COMPLETED', 'SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'PARTIALLY_COMPLETED', 'DONE'].includes(st)) {
+        return true;
+      }
+      if (['PENDING', 'NOT_STARTED', 'UNASSIGNED', 'DRAFT', 'NEW', 'OPEN', 'CREATED', 'ASSIGNED', 'CANCELLED'].includes(st)) {
+        return false;
+      }
+      return true;
+    };
 
     try {
       const [taskRes, execRes] = await Promise.all([
-        taskService.getTaskDetail(targetId).catch(() => null),
-        taskService.getTaskExecution(targetId).catch(execErr => {
-          console.log(`[HddExecutionMapPage] Execution endpoint response for ${targetId}:`, execErr);
+        taskService.getTaskDetail(cleanTarget).catch(() => null),
+        taskService.getTaskExecution(cleanTarget).catch(execErr => {
+          console.log(`[HddExecutionMapPage] Execution endpoint response for ${cleanTarget}:`, execErr);
           return null;
         })
       ]);
@@ -674,47 +692,36 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
       const taskData = taskRes?.data?.data || taskRes?.data || null;
       if (!taskData) return null;
 
-      // Ensure taskData has a valid human-readable taskCode (e.g. TASK-2026-XXXXX), fallback to my-tasks if missing
-      if (!taskData.taskCode || isMongoHexId(taskData.taskCode)) {
-        try {
-          const myTasksRes = await taskService.getMyTasks();
-          const list = myTasksRes?.data?.data?.results || myTasksRes?.data?.results || myTasksRes?.data?.data || myTasksRes?.data || [];
-          const matched = Array.isArray(list) && list.find(t =>
-            String(t.id || t._id) === String(targetId) ||
-            String(t.id || t._id).startsWith(String(targetId)) ||
-            String(t.taskCode) === String(targetId)
-          );
-          if (matched && matched.taskCode && !isMongoHexId(matched.taskCode)) {
-            taskData.taskCode = matched.taskCode;
-            if (!taskData.displayName || isMongoHexId(taskData.displayName)) {
-              taskData.displayName = matched.displayName || matched.name;
-            }
-          }
-        } catch (e) { /* ignore fallback error */ }
-      }
-
       const execData = execRes?.data?.data || execRes?.data || null;
       let normalized = mapHddExecutionResponse(taskData, execData);
       if (!normalized) return null;
 
-      // Check if child tasks under this task have telemetry, and aggregate them into THIS user's task
-      try {
-        let children = taskData.children;
-        if (!Array.isArray(children) || children.length === 0) {
-          const childrenRes = await taskService.getTaskChildren(targetId);
-          children = childrenRes?.data?.data || childrenRes?.data || [];
-        }
+      const alreadyHasTelemetry = Boolean(
+        (normalized.shots && normalized.shots.length > 0) ||
+        (normalized.pits && normalized.pits.length > 0) ||
+        (normalized.depthPoints && normalized.depthPoints.length > 0)
+      );
 
-        if (Array.isArray(children) && children.length > 0) {
-          const childResults = await Promise.all(
-            children.map(child => {
-              const childId = child.id || child._id || child.taskId;
-              return childId ? resolveExecutionData(childId, maxDepth - 1) : Promise.resolve(null);
-            })
-          );
+      // Only traverse child tasks if this task itself has no direct execution telemetry (i.e., parent/container task)
+      if (!alreadyHasTelemetry) {
+        try {
+          let children = taskData.children;
+          if (!Array.isArray(children) || children.length === 0) {
+            const childrenRes = await taskService.getTaskChildren(cleanTarget);
+            children = childrenRes?.data?.data || childrenRes?.data || [];
+          }
 
-          // Merge any valid child shots, pits, and depth points into execution object
-          childResults.filter(Boolean).forEach(childNorm => {
+          if (Array.isArray(children) && children.length > 0) {
+            const activeChildren = children.filter(hasTaskReflectedActivity).slice(0, 10);
+            const childResults = await Promise.all(
+              activeChildren.map(child => {
+                const childId = child.id || child._id || child.taskId;
+                return childId ? resolveExecutionData(childId, maxDepth - 1, visitedIds) : Promise.resolve(null);
+              })
+            );
+
+            // Merge any valid child shots, pits, and depth points into execution object
+            childResults.filter(Boolean).forEach(childNorm => {
             if (childNorm.shots && childNorm.shots.length > 0) {
               const mergedShots = [...(normalized.shots || [])];
               const seenShotKeys = new Set(mergedShots.map(s => `${s.serialNo || s.name || ''}_${s.startTime || ''}`));
@@ -822,28 +829,35 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
           });
         }
       } catch (childErr) {
-        console.log(`[HddExecutionMapPage] getTaskChildren error for ${targetId}:`, childErr);
+        console.log(`[HddExecutionMapPage] getTaskChildren error for ${cleanTarget}:`, childErr);
+      }
       }
 
-      // If this task has a parentTaskId (e.g. route segment), resolve sibling segments to ensure full route telemetry
-      if (taskData.parentTaskId && maxDepth > 1) {
+      // Only resolve sibling segments when the target task had no direct telemetry of its own
+      const hasAnyAfterChildren = Boolean(
+        (normalized.shots && normalized.shots.length > 0) ||
+        (normalized.pits && normalized.pits.length > 0) ||
+        (normalized.depthPoints && normalized.depthPoints.length > 0)
+      );
+      if (!hasAnyAfterChildren && taskData.parentTaskId && maxDepth > 1) {
         try {
           const parentChildrenRes = await taskService.getTaskChildren(taskData.parentTaskId);
           const siblings = parentChildrenRes?.data?.data || parentChildrenRes?.data || [];
           if (Array.isArray(siblings) && siblings.length > 1) {
             const thisUserId = taskData.assignee?.id || taskData.assignee?._id || taskData.assigneeId || (typeof taskData.assignee === 'string' ? taskData.assignee : null);
             const siblingTasks = siblings.filter(s => {
-              if (!(s.id || s._id) || String(s.id || s._id) === String(targetId)) return false;
+              const sId = s.id || s._id;
+              if (!sId || String(sId) === cleanTarget || visitedIds.has(String(sId))) return false;
               if (thisUserId) {
                 const sUserId = s.assignee?.id || s.assignee?._id || s.assigneeId || (typeof s.assignee === 'string' ? s.assignee : null);
                 if (sUserId && String(sUserId) !== String(thisUserId)) return false;
               }
-              return true;
-            });
+              return hasTaskReflectedActivity(s);
+            }).slice(0, 10);
             const siblingResults = await Promise.all(
               siblingTasks.map(sib => {
                 const sibId = sib.id || sib._id;
-                return sibId ? resolveExecutionData(sibId, 1) : Promise.resolve(null);
+                return sibId ? resolveExecutionData(sibId, 1, visitedIds) : Promise.resolve(null);
               })
             );
 
@@ -974,7 +988,7 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
         const blkParams = {
           task_type: 'FIBER_TRENCHING_DUCTING_TASK',
           page: 0,
-          size: 50
+          size: 10
         };
         if (paramState && paramState !== 'all') blkParams.state = paramState;
         if (paramDistrict && paramDistrict !== 'all' && paramDistrict !== 'OTHER') blkParams.district = paramDistrict;
@@ -1029,36 +1043,41 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
 
       if (isUserMode) {
         const targetUserId = paramUserId || paramUserName;
-        const userParams = {
-          task_type: 'FIBER_TRENCHING_DUCTING_TASK',
-          page: 0,
-          size: 50,
-          userId: targetUserId
-        };
-        if (paramState && paramState !== 'all') userParams.state = paramState;
-        if (paramDistrict && paramDistrict !== 'all' && paramDistrict !== 'OTHER') userParams.district = paramDistrict;
-        if (paramBlock && paramBlock !== 'all' && paramBlock !== 'OTHER') userParams.block = paramBlock;
+        let tasks = [];
 
-        const res = await taskService.getMapViewExecutions(userParams);
-        const resData = res?.data?.data || res?.data || res;
-        let tasks = resData?.results || resData?.content || (Array.isArray(resData) ? resData : []);
-
-        // If block parameter was overly restrictive or caused 0 results, retry without block
-        if ((!tasks || tasks.length === 0) && userParams.block) {
-          const { block, ...relaxedParams } = userParams;
-          const retryRes = await taskService.getMapViewExecutions(relaxedParams);
-          const rData = retryRes?.data?.data || retryRes?.data || retryRes;
-          const rTasks = rData?.results || rData?.content || (Array.isArray(rData) ? rData : []);
-          if (rTasks && rTasks.length > 0) {
-            tasks = rTasks;
-          }
-        }
-
-        // If still 0 tasks and cleanId is a valid task ID, try resolving the specific task
-        if ((!tasks || tasks.length === 0) && cleanId && cleanId !== 'block' && cleanId !== 'user') {
+        // Fast path: when a concrete task/execution ID is in the URL, load that task directly first (~2 API calls)
+        if (cleanId && cleanId !== 'block' && cleanId !== 'user') {
           const directTask = await resolveExecutionData(cleanId);
           if (directTask && (directTask.shots?.length || directTask.pits?.length || directTask.depthPoints?.length)) {
             tasks = [directTask];
+          }
+        }
+
+        // Fallback to 10-task paginated user-scoped map view executions only if direct task had no telemetry
+        if (!tasks || tasks.length === 0) {
+          const userParams = {
+            task_type: 'FIBER_TRENCHING_DUCTING_TASK',
+            page: 0,
+            size: 10,
+            userId: targetUserId
+          };
+          if (paramState && paramState !== 'all') userParams.state = paramState;
+          if (paramDistrict && paramDistrict !== 'all' && paramDistrict !== 'OTHER') userParams.district = paramDistrict;
+          if (paramBlock && paramBlock !== 'all' && paramBlock !== 'OTHER') userParams.block = paramBlock;
+
+          const res = await taskService.getMapViewExecutions(userParams);
+          const resData = res?.data?.data || res?.data || res;
+          tasks = resData?.results || resData?.content || (Array.isArray(resData) ? resData : []);
+
+          // If block parameter was overly restrictive or caused 0 results, retry without block
+          if ((!tasks || tasks.length === 0) && userParams.block) {
+            const { block, ...relaxedParams } = userParams;
+            const retryRes = await taskService.getMapViewExecutions(relaxedParams);
+            const rData = retryRes?.data?.data || retryRes?.data || retryRes;
+            const rTasks = rData?.results || rData?.content || (Array.isArray(rData) ? rData : []);
+            if (rTasks && rTasks.length > 0) {
+              tasks = rTasks;
+            }
           }
         }
 

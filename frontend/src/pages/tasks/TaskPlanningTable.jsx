@@ -17,7 +17,7 @@ export const TaskPlanningTable = ({ category, onCategoryChange, totalCategoryCou
 
   // Pagination
   const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState(25);
+  const [pageSize, setPageSize] = useState(10);
   const [totalElements, setTotalElements] = useState(totalCategoryCount || 0);
   const [totalPages, setTotalPages] = useState(1);
 

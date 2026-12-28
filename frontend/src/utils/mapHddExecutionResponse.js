@@ -793,7 +793,15 @@ export const mapHddExecutionResponse = (task, execution = null) => {
 export const mergeMultipleTasksExecution = (tasksList, activeDate = null, options = {}) => {
   if (!Array.isArray(tasksList) || tasksList.length === 0) return null;
 
-  const normalizedList = tasksList.map(t => mapHddExecutionResponse(t)).filter(Boolean);
+  const normalizedList = tasksList
+    .map(t => {
+      if (!t || typeof t !== 'object') return null;
+      if (Array.isArray(t.depthPoints) && Array.isArray(t.shots) && Array.isArray(t.pits) && t.trench && t.statistics) {
+        return t;
+      }
+      return mapHddExecutionResponse(t);
+    })
+    .filter(Boolean);
   if (normalizedList.length === 0) return null;
 
   const primary = normalizedList[0];
@@ -919,10 +927,16 @@ export const mergeMultipleTasksExecution = (tasksList, activeDate = null, option
   const totalTrenchMeters = allShots.reduce((sum, s) => sum + (s.lengthMeters || 0), 0);
   const formattedTrenchDistance = totalTrenchMeters >= 1000 ? `${(totalTrenchMeters / 1000).toFixed(2)} km` : `${totalTrenchMeters.toFixed(2)} m`;
 
-  const depths = allDepthPoints.map(dp => Number(dp.depth)).filter(d => !isNaN(d) && d > 0);
-  const minDepth = depths.length > 0 ? Math.min(...depths) : 0;
-  const maxDepth = depths.length > 0 ? Math.max(...depths) : 0;
-  const depthRangeStr = depths.length > 0 ? `${minDepth.toFixed(2)}m – ${maxDepth.toFixed(2)}m` : 'N/A';
+  let minDepth = Infinity;
+  let maxDepth = -Infinity;
+  for (let i = 0; i < allDepthPoints.length; i++) {
+    const d = Number(allDepthPoints[i]?.depth);
+    if (!isNaN(d) && d > 0) {
+      if (d < minDepth) minDepth = d;
+      if (d > maxDepth) maxDepth = d;
+    }
+  }
+  const depthRangeStr = (minDepth !== Infinity && maxDepth !== -Infinity) ? `${minDepth.toFixed(2)}m – ${maxDepth.toFixed(2)}m` : 'N/A';
 
   const userDisplayName = isBlockMode
     ? `Block ${options.block || primary.block} (${usersSet.size} ${usersSet.size === 1 ? 'user' : 'users'})`

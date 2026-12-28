@@ -1,9 +1,10 @@
-import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import React, { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   LucideRefreshCw,
   LucideChevronDown,
   LucideChevronRight,
+  LucideChevronLeft,
   LucideArrowLeft,
   Globe
 } from 'lucide-react';
@@ -71,6 +72,11 @@ export const TrenchingMapViewPage = () => {
   const [rawTasksList, setRawTasksList] = useState([]);
   const [fetchedChildrenTaskIds, setFetchedChildrenTaskIds] = useState(() => new Set());
   const [normalizedExecutions, setNormalizedExecutions] = useState([]);
+  const [page, setPage] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalElements, setTotalElements] = useState(0);
+  const [rateLimitedNotice, setRateLimitedNotice] = useState(false);
+  const hasLoadedExecutionsRef = useRef(false);
 
   // Filters State
   const [selectedState, setSelectedState] = useState('ALL');
@@ -263,60 +269,56 @@ export const TrenchingMapViewPage = () => {
     setNormalizedExecutions(Array.from(userExecMap.values()));
   }, [selectedDate]);
 
-  const fetchHddData = useCallback(async (isManualRefresh = false) => {
-    if (normalizedExecutions.length === 0) {
+  const fetchHddData = useCallback(async (targetPage = page) => {
+    if (!hasLoadedExecutionsRef.current) {
       setLoading(true);
     } else {
       setIsBackgroundLoading(true);
     }
     setError(null);
+    setRateLimitedNotice(false);
     const params = {
       task_type: 'FIBER_TRENCHING_DUCTING_TASK',
-      page: 0,
-      size: 50
+      page: targetPage,
+      size: 10
     };
-    if (isManualRefresh) {
-      params.refresh = true;
-    }
     if (selectedVendorId && selectedVendorId !== 'all') {
       params.vendor_id = selectedVendorId;
     }
     try {
-      // Fetch 100% real-time live execution tasks directly from upstream iLync API in-memory
+      // Fetch reflected execution tasks via 10-task backend pagination (respects shared cache & rate limits)
       const res = await taskService.getMapViewExecutions(params);
       const resData = res?.data?.data || res?.data || res;
       const rawTasks = resData?.results || resData?.content || (Array.isArray(resData) ? resData : []);
+      const nextTotal = resData?.totalElements !== undefined ? Number(resData.totalElements) : (resData?.total !== undefined ? Number(resData.total) : rawTasks.length);
+      const nextTotalPages = resData?.totalPages !== undefined ? Number(resData.totalPages) : Math.max(1, Math.ceil(nextTotal / 10));
 
+      hasLoadedExecutionsRef.current = true;
+      setPage(targetPage);
+      setTotalElements(Number.isFinite(nextTotal) ? nextTotal : rawTasks.length);
+      setTotalPages(Math.max(1, Number.isFinite(nextTotalPages) ? nextTotalPages : 1));
+      setRateLimitedNotice(Boolean(resData?.rate_limited));
       setRawTasksList(rawTasks);
       processAndSetExecutions(rawTasks);
-      setLoading(false);
-      setIsBackgroundLoading(false);
-
     } catch (err) {
       console.error('[TrenchingMapViewPage] Error fetching HDD execution data:', err);
-      // Fallback with live parameters if dedicated endpoint errors
-      try {
-        const fallbackRes = await taskService.getMyTasks({ ...params, live: true, telemetry: true });
-        const fbData = fallbackRes?.data?.data || fallbackRes?.data || fallbackRes;
-        const fbTasks = fbData?.results || fbData?.content || (Array.isArray(fbData) ? fbData : []);
-        setRawTasksList(fbTasks);
-        processAndSetExecutions(fbTasks);
-      } catch (fbErr) {
-        // If we already have execution data loaded, do not blank out screen
-        if (normalizedExecutions.length === 0) {
-          setError(fbErr?.message || err?.message || 'Failed to load live HDD execution data from server.');
-        } else {
-          console.warn('[TrenchingMapViewPage] Retaining cached executions after background sync error');
-        }
+      const apiErrMsg = err?.response?.data?.message || err?.response?.data?.detail || err?.message || 'Failed to load live HDD execution data from server.';
+      if (!hasLoadedExecutionsRef.current) {
+        setError(apiErrMsg);
+      } else {
+        setRateLimitedNotice(err?.response?.status === 429);
+        console.warn('[TrenchingMapViewPage] Retaining cached executions after sync error:', apiErrMsg);
       }
+    } finally {
       setLoading(false);
       setIsBackgroundLoading(false);
     }
-  }, [selectedVendorId, processAndSetExecutions, normalizedExecutions.length]);
+  }, [page, selectedVendorId, processAndSetExecutions]);
 
   useEffect(() => {
-    fetchHddData();
-  }, [fetchHddData]);
+    fetchHddData(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedVendorId]);
 
   useEffect(() => {
     if (rawTasksList && rawTasksList.length > 0) {
@@ -468,7 +470,7 @@ export const TrenchingMapViewPage = () => {
           <button
             type="button"
             className="btn-secondary"
-            onClick={() => fetchHddData(true)}
+            onClick={() => fetchHddData(page)}
             disabled={loading || isBackgroundLoading}
           >
             <LucideRefreshCw size={13} className={(loading || isBackgroundLoading) ? 'animate-spin' : ''} />
@@ -499,12 +501,38 @@ export const TrenchingMapViewPage = () => {
       </div>
 
       <div className="panel" style={{ padding: 0 }}>
-        <div className="panel-header" style={{ padding: '14px 16px', marginBottom: 0, borderBottom: '1px solid var(--border)' }}>
+        <div className="panel-header" style={{ padding: '14px 16px', marginBottom: 0, borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
           <div>
             <div className="panel-title">Execution progress</div>
             <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 2 }}>
-              District → block → field user
+              District → block → field user · 10 tasks/page · reflected execution only
+              {rateLimitedNotice ? ' · Partial cache active (API rate limit)' : ''}
             </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+              Page {page + 1} of {Math.max(1, totalPages)}
+              {totalElements > 0 ? ` (${totalElements} tasks)` : ''}
+            </span>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ height: 30, padding: '0 10px', fontSize: '0.75rem' }}
+              disabled={page <= 0 || loading || isBackgroundLoading}
+              onClick={() => fetchHddData(Math.max(0, page - 1))}
+            >
+              <LucideChevronLeft size={14} /> Prev
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ height: 30, padding: '0 10px', fontSize: '0.75rem' }}
+              disabled={page + 1 >= totalPages || loading || isBackgroundLoading}
+              onClick={() => fetchHddData(page + 1)}
+            >
+              Next <LucideChevronRight size={14} />
+            </button>
           </div>
         </div>
 
@@ -516,7 +544,7 @@ export const TrenchingMapViewPage = () => {
               type="button"
               className="btn-primary"
               style={{ marginTop: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}
-              onClick={() => fetchHddData(true)}
+              onClick={() => fetchHddData(page)}
             >
               <LucideRefreshCw size={14} /> Try Again
             </button>

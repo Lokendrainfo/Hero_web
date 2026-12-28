@@ -565,18 +565,19 @@ class IlyncMyTasksListView(IlyncBaseView):
         except ValueError:
             page = 0
         try:
-            size = min(100, max(1, int(request.query_params.get('size', 50))))
+            size = min(50, max(1, int(request.query_params.get('size', 10))))
         except ValueError:
-            size = 50
+            size = 10
 
         task_type = request.query_params.get('taskType') or request.query_params.get('task_type')
         extra_params = {k: v for k, v in request.query_params.items() if k not in ['page', 'size', 'taskType', 'task_type']}
 
         from apps.common.task_scope import get_user_authorized_tasks
-        from apps.common.ttl_cache import ttl_get, ttl_set
+        from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set, ttl_get, ttl_set
+        from apps.integrations.exceptions import IlyncRateLimitException
         user = request.user if request.user and request.user.is_authenticated else None
         u_id = getattr(user, 'id', 'anon') if user else 'anon'
-        fallback_cache_key = f"my_tasks_fb:{u_id}:{task_type}"
+        fallback_cache_key = f"my_tasks_fb:{u_id}:{task_type}:{page}:{size}"
 
         try:
             scoped_data = get_user_authorized_tasks(
@@ -588,10 +589,18 @@ class IlyncMyTasksListView(IlyncBaseView):
                 extra_params=extra_params
             )
             if scoped_data and isinstance(scoped_data, dict) and scoped_data.get('results'):
+                shared_ttl_set(fallback_cache_key, scoped_data, ttl_seconds=1800)
                 ttl_set(fallback_cache_key, scoped_data, ttl_seconds=1800)
+        except IlyncRateLimitException as exc:
+            logger.warning("[my-tasks] Rate limit reached: %s", exc)
+            cached = shared_ttl_get(fallback_cache_key) or ttl_get(fallback_cache_key)
+            if cached:
+                logger.info("[my-tasks] Serving fallback cached tasks after rate limit")
+                return success_response(data=cached, message="Serving cached tasks (API rate limit active)")
+            raise
         except Exception as exc:
             logger.error("[my-tasks] Error fetching tasks: %s", exc, exc_info=True)
-            cached = ttl_get(fallback_cache_key)
+            cached = shared_ttl_get(fallback_cache_key) or ttl_get(fallback_cache_key)
             if cached:
                 logger.info("[my-tasks] Serving fallback cached tasks after upstream error")
                 return success_response(data=cached, message="Serving cached tasks (upstream temporary issue)")
@@ -1211,44 +1220,76 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
     """
     Real-time Live Trenching Map View Executions endpoint.
     Optimized request-time in-memory execution pipeline:
-    1. Fetches task hierarchy without heavy telemetry upfront.
+    1. Fetches 10-task paginated hierarchy without heavy telemetry upfront.
     2. Filters tasks by state/district/block/userId FIRST.
-    3. Fetches & prunes telemetry ONLY for the final relevant leaf tasks.
-    4. Returns single array in 'results' (no 'content' duplicate).
+    3. Fetches & prunes telemetry ONLY for relevant leaf tasks with reflected execution data.
+    4. Returns single array in 'results' plus pagination metadata (no 'content' duplicate).
     DO NOT store anything in the database (100% live in-memory streaming).
     """
     def get(self, request):
         import time
+        import threading
         from concurrent.futures import ThreadPoolExecutor
-        from apps.common.task_scope import get_user_authorized_tasks, resolve_latest_task_timestamp
-        from apps.common.ttl_cache import ttl_get, ttl_set
-        from apps.integrations.exceptions import IlyncNotFoundException
+        from apps.common.task_scope import (
+            get_user_authorized_tasks,
+            resolve_latest_task_timestamp,
+            has_reflected_execution_data,
+        )
+        from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set, ttl_get, ttl_set
+        from apps.integrations.exceptions import IlyncNotFoundException, IlyncRateLimitException
 
         t_start = time.time()
         user = request.user if request.user and request.user.is_authenticated else None
 
         q_params = getattr(request, 'query_params', getattr(request, 'GET', {}))
-        extra_params = {k: v for k, v in q_params.items() if k not in ['page', 'size', 'taskType', 'task_type', 'telemetry', 'include_telemetry']}
+        try:
+            page = max(0, int(q_params.get('page', 0)))
+        except (TypeError, ValueError):
+            page = 0
+        try:
+            size = min(10, max(1, int(q_params.get('size', 10))))
+        except (TypeError, ValueError):
+            size = 10
+
+        extra_params = {
+            k: v for k, v in q_params.items()
+            if k not in ['page', 'size', 'taskType', 'task_type', 'telemetry', 'include_telemetry', 'refresh', 'nocache']
+        }
         extra_params['live'] = 'true'
 
         u_id = getattr(user, 'id', 'anon') if user else 'anon'
-        fallback_cache_key = f"map_view_exec_fb:{u_id}"
+        fallback_cache_key = f"map_view_exec_fb:{u_id}:{page}:{size}"
+        latest_fallback_key = f"map_view_exec_fb:{u_id}:latest"
 
-        # 1. Fetch authorized tasks and hierarchy WITHOUT telemetry upfront (fast)
+        # 1. Fetch 10 authorized root tasks and hierarchy WITHOUT telemetry upfront (fast)
         try:
             scoped_data = get_user_authorized_tasks(
                 user=user,
                 request=request,
                 task_type='FIBER_TRENCHING_DUCTING_TASK',
-                page=0,
-                size=50,
+                page=page,
+                size=size,
                 extra_params=extra_params,
                 expand_hierarchy=True,
                 include_telemetry=False
             )
+        except IlyncRateLimitException as exc:
+            logger.warning("[map-view-executions] Rate limit reached: %s", exc)
+            cached_data = shared_ttl_get(fallback_cache_key) or ttl_get(fallback_cache_key)
+            if not cached_data and page == 0:
+                cached_data = shared_ttl_get(latest_fallback_key) or ttl_get(latest_fallback_key)
+            if cached_data:
+                logger.info("[map-view-executions] Serving fallback cached tasks after rate limit")
+                return success_response(
+                    data=cached_data,
+                    message="Serving cached map view executions (API rate limit active)"
+                )
+            raise
         except Exception as exc:
             logger.error("[map-view-executions] Error fetching authorized tasks: %s", exc, exc_info=True)
-            cached_data = ttl_get(fallback_cache_key)
+            cached_data = shared_ttl_get(fallback_cache_key) or ttl_get(fallback_cache_key)
+            if not cached_data and page == 0:
+                cached_data = shared_ttl_get(latest_fallback_key) or ttl_get(latest_fallback_key)
             if cached_data:
                 logger.info("[map-view-executions] Serving fallback cached tasks after upstream error")
                 return success_response(
@@ -1364,7 +1405,7 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                     message="No execution tasks found for selected user"
                 )
 
-        # 4. Fetch & Prune Telemetry ONLY for relevant leaf tasks in the filtered set
+        # 4. Fetch & Prune Telemetry ONLY for relevant leaf tasks that reflect execution data
         seg_candidates = [
             t for t in enriched_tasks
             if isinstance(t, dict) and (
@@ -1372,12 +1413,13 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                 or t.get('depth') == 2
                 or (t.get('totalSegments') == 0)
                 or not t.get('totalSegments')
-            )
+            ) and has_reflected_execution_data(t, require_explicit_activity=True)
         ]
 
         client = IlyncClient(request=request)
         telemetry_calls_count = 0
         t_telemetry_start = time.time()
+        rate_limited_event = threading.Event()
 
         def fetch_and_attach_exec(task_obj):
             nonlocal telemetry_calls_count
@@ -1387,7 +1429,6 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
             if not tid:
                 return
 
-            from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set
             exec_cache_key = f"task_exec:{tid}"
             cached_exec = shared_ttl_get(exec_cache_key)
             if cached_exec is not None:
@@ -1406,6 +1447,9 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                         if mach.get('machineName') and not task_obj.get('machineName'):
                             task_obj['machineName'] = mach.get('machineName')
                         task_obj['trenchingMachineDetails'] = mach
+                return
+
+            if rate_limited_event.is_set():
                 return
 
             telemetry_calls_count += 1
@@ -1441,13 +1485,16 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                             task_obj['coveredLengthKm'] = round(tot_m / 1000.0, 3)
                 else:
                     shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
+            except IlyncRateLimitException:
+                rate_limited_event.set()
+                logger.warning("[map-view-executions] Rate limit reached during telemetry fan-out; stopping remaining calls cleanly")
             except IlyncNotFoundException:
                 shared_ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=1800)
             except Exception as exc:
                 logger.warning("[map-view-executions] Error fetching execution for tid=%s: %s", tid, type(exc).__name__)
 
         if seg_candidates:
-            workers = min(12, max(1, len(seg_candidates)))
+            workers = min(6, max(1, len(seg_candidates)))
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 list(executor.map(fetch_and_attach_exec, seg_candidates))
 
@@ -1465,12 +1512,28 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
             dict(q_params)
         )
 
+        # Keep only reflected tasks or parents/tasks that carry real execution/progress when reflected data exists
+        reflected_tasks = [
+            t for t in enriched_tasks
+            if has_reflected_execution_data(t, require_explicit_activity=True)
+        ]
+
+        total_elements = scoped_data.get('totalElements', scoped_data.get('total', len(reflected_tasks))) if isinstance(scoped_data, dict) else len(reflected_tasks)
+        total_pages = scoped_data.get('totalPages', scoped_data.get('total_pages', 1 if reflected_tasks else 0)) if isinstance(scoped_data, dict) else (1 if reflected_tasks else 0)
+
         final_payload = {
-            "results": enriched_tasks,
-            "total": len(enriched_tasks),
-            "is_live": True
+            "results": reflected_tasks,
+            "total": total_elements,
+            "totalElements": total_elements,
+            "totalPages": total_pages,
+            "page": page,
+            "size": size,
+            "is_live": True,
+            "rate_limited": rate_limited_event.is_set(),
         }
-        if enriched_tasks:
+        if reflected_tasks:
+            shared_ttl_set(fallback_cache_key, final_payload, ttl_seconds=1800)
+            shared_ttl_set(latest_fallback_key, final_payload, ttl_seconds=1800)
             ttl_set(fallback_cache_key, final_payload, ttl_seconds=1800)
 
         return success_response(
@@ -1703,11 +1766,21 @@ class IlyncGreenSurveyMapView(IlyncBaseView):
                 'createdAt': task_dict.get('createdAt'),
             }
 
-        # 1. Fetch all authorized Green Survey tasks with hierarchy
-        cache_key = f"green_survey_meta:{user.id if user else 'anon'}:{req_state}"
+        # 1. Fetch 10-task paginated authorized Green Survey tasks with hierarchy
+        from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set
+        try:
+            page = max(0, int(q_params.get('page', 0)))
+        except (TypeError, ValueError):
+            page = 0
+        try:
+            size = min(25, max(1, int(q_params.get('size', 10))))
+        except (TypeError, ValueError):
+            size = 10
+
+        cache_key = f"green_survey_meta:{user.id if user else 'anon'}:{req_state}:{page}:{size}"
         raw_tasks = None
         if not force_refresh:
-            raw_tasks = ttl_get(cache_key)
+            raw_tasks = shared_ttl_get(cache_key) or ttl_get(cache_key)
 
         if not raw_tasks:
             try:
@@ -1715,16 +1788,17 @@ class IlyncGreenSurveyMapView(IlyncBaseView):
                     user=user,
                     request=request,
                     task_type='GREEN_SURVEY',
-                    page=0,
-                    size=100,
+                    page=page,
+                    size=size,
                     expand_hierarchy=True,
                     include_telemetry=False
                 )
                 raw_tasks = scoped_data.get('results', []) if isinstance(scoped_data, dict) else []
+                shared_ttl_set(cache_key, raw_tasks, ttl_seconds=900)
                 ttl_set(cache_key, raw_tasks, ttl_seconds=900)
             except Exception as e:
                 logger.error("[IlyncGreenSurveyMapView] Error loading authorized tasks: %s", e)
-                raw_tasks = []
+                raw_tasks = shared_ttl_get(cache_key) or ttl_get(cache_key) or []
 
         all_tasks_dict = {}
         all_tasks_meta = []
