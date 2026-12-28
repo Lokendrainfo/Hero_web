@@ -18,3 +18,4 @@ pytest-django>=4.5.2
 python-dotenv>=1.0.0
 whitenoise>=6.5.0
 gevent>=24.10.1
+cryptography>=42.0.0
