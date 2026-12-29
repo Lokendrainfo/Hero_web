@@ -682,8 +682,12 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
 
     try {
       const [taskRes, execRes] = await Promise.all([
-        taskService.getTaskDetail(cleanTarget).catch(() => null),
+        taskService.getTaskDetail(cleanTarget).catch(taskErr => {
+          if (taskErr?.response?.status === 429) throw taskErr;
+          return null;
+        }),
         taskService.getTaskExecution(cleanTarget).catch(execErr => {
+          if (execErr?.response?.status === 429) throw execErr;
           console.log(`[HddExecutionMapPage] Execution endpoint response for ${cleanTarget}:`, execErr);
           return null;
         })
@@ -829,6 +833,7 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
           });
         }
       } catch (childErr) {
+        if (childErr?.response?.status === 429) throw childErr;
         console.log(`[HddExecutionMapPage] getTaskChildren error for ${cleanTarget}:`, childErr);
       }
       }
@@ -948,12 +953,17 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
             });
           }
         } catch (sibErr) {
+          if (sibErr?.response?.status === 429) throw sibErr;
           console.log(`[HddExecutionMapPage] Sibling resolution error for ${targetId}:`, sibErr);
         }
       }
 
       return normalized;
     } catch (err) {
+      if (err?.response?.status === 429) {
+        const msg = err?.response?.data?.message || err?.response?.data?.detail || 'NetInfra API call limit reached (global_min: 120/60s)';
+        throw new Error(msg);
+      }
       console.error(`[HddExecutionMapPage] Error resolving target ${targetId}:`, err);
       return null;
     }

@@ -254,3 +254,87 @@ class MapViewPaginationAndReflectedDataTests(TestCase):
             finally:
                 shared_ttl_delete(f"s3_url:{key}")
                 ttl_delete(f"s3_url:{key}")
+
+    @patch("apps.integrations.ilync_client.IlyncClient.get_task_execution")
+    @patch("apps.integrations.ilync_client.IlyncClient.get_task_children")
+    @patch("apps.integrations.ilync_client.IlyncClient.get_task_by_id")
+    def test_task_execution_skips_redundant_detail_and_unstarted_siblings(
+        self, mock_get_by_id, mock_get_children, mock_get_exec
+    ):
+        from apps.integrations.views import IlyncTaskExecutionView
+
+        tid = "6b290c66ff6a27f9ffeb2abd"
+        mock_get_by_id.return_value = {
+            "success": True,
+            "data": {
+                "id": tid,
+                "taskType": "FIBER_TRENCHING_DUCTING_TASK",
+                "parentTaskId": "6b290c66ff6a27f9ffeb2000",
+                "assigneeSnapshot": {"userId": "6aed8750ca493f61c7d1fba9", "name": "Raju"},
+            },
+        }
+        mock_get_exec.return_value = {
+            "success": True,
+            "data": {
+                "fieldData": {
+                    "trenching": {
+                        "hddShot": [{"hddShotSerialNo": "S-1", "hddStartTime": "29-12-2026 09:00:00", "hddEndTime": "29-12-2026 10:00:00", "tentativeShotLength": 100}],
+                        "pitDetails": [],
+                    }
+                }
+            },
+        }
+        mock_get_children.return_value = {
+            "success": True,
+            "data": [
+                {"id": "6b290c66ff6a27f9ffeb2001", "status": "NOT_STARTED", "coveredLengthKm": 0, "assigneeSnapshot": {"userId": "6aed8750ca493f61c7d1fba9"}},
+                {"id": "6b290c66ff6a27f9ffeb2002", "status": "IN_PROGRESS", "coveredLengthKm": 0.4, "assigneeSnapshot": {"userId": "other-user-999"}},
+            ],
+        }
+
+        req = self.factory.get(f"/api/v1/integrations/tasks/{tid}/execution/?userId=6aed8750ca493f61c7d1fba9")
+        force_authenticate(req, user=self.admin_user)
+        res = IlyncTaskExecutionView.as_view()(req, task_id=tid)
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        # Task detail fetched ONCE (not duplicated) and never per-sibling
+        self.assertEqual(mock_get_by_id.call_count, 1)
+        # Only direct task execution fetched; unstarted stub and other-user sibling skipped
+        self.assertEqual(mock_get_exec.call_count, 1)
+        self.assertEqual(len(res.data["data"]["fieldData"]["trenching"]["hddShot"]), 1)
+
+    @patch("apps.integrations.ilync_client.IlyncClient.get")
+    def test_ilync_client_serves_stale_detail_and_execution_on_rate_limit(self, mock_client_get):
+        from django.test import override_settings
+        from apps.common.ttl_cache import shared_ttl_delete
+        from apps.integrations.ilync_client import IlyncClient
+
+        tid = "6b290c66ff6a27f9ffeb2abd"
+        mock_client_get.side_effect = [
+            {"success": True, "data": {"id": tid, "taskType": "FIBER_TRENCHING_DUCTING_TASK"}},
+            {"success": True, "data": {"fieldData": {"trenching": {"hddShot": [{"hddShotSerialNo": "S-STALE"}]}}}},
+            IlyncRateLimitException("NetInfra API call limit reached (global_min: 120/60s)"),
+            IlyncRateLimitException("NetInfra API call limit reached (global_min: 120/60s)"),
+        ]
+
+        with override_settings(ILYNC_CLIENT_CACHE_IN_TESTS=True, ILYNC_SHARED_CACHE_IN_TESTS=True):
+            try:
+                c = IlyncClient()
+                self.assertEqual(c.get_task_by_id(tid)["data"]["id"], tid)
+                self.assertEqual(c.get_task_execution(tid)["data"]["fieldData"]["trenching"]["hddShot"][0]["hddShotSerialNo"], "S-STALE")
+
+                # Expire fresh keys while leaving :stale intact
+                shared_ttl_delete(f"ilync:task_detail:{tid}")
+                ttl_delete(f"ilync:task_detail:{tid}")
+                shared_ttl_delete(f"ilync:task_exec:{tid}")
+                ttl_delete(f"ilync:task_exec:{tid}")
+
+                # Under rate-limit, client still serves stale detail and execution cleanly
+                self.assertEqual(c.get_task_by_id(tid)["data"]["id"], tid)
+                self.assertEqual(c.get_task_execution(tid)["data"]["fieldData"]["trenching"]["hddShot"][0]["hddShotSerialNo"], "S-STALE")
+            finally:
+                for suffix in ("detail", "exec"):
+                    shared_ttl_delete(f"ilync:task_{suffix}:{tid}")
+                    shared_ttl_delete(f"ilync:task_{suffix}:{tid}:stale")
+                    ttl_delete(f"ilync:task_{suffix}:{tid}")
+                    ttl_delete(f"ilync:task_{suffix}:{tid}:stale")

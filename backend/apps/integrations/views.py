@@ -718,23 +718,25 @@ class IlyncMyVendorView(IlyncBaseView):
 class IlyncTaskDetailView(IlyncBaseView):
     def get(self, request, task_id):
         user = request.user if request.user and request.user.is_authenticated else None
-        from apps.common.task_scope import is_task_authorized_for_user
-        
+        from apps.common.task_scope import is_task_authorized_for_user, get_user_authorized_tasks
+        from apps.integrations.exceptions import IlyncRateLimitException
+
         # Verify user authorization strictly
         if not is_task_authorized_for_user(user, task_id, request=request):
             return Response({"success": False, "message": "Task not found or unauthorized"}, status=status.HTTP_404_NOT_FOUND)
-        
+
         clean_id = str(task_id).replace('_route_', '').split('_')[0]
         try:
             client = IlyncClient(request=request)
             res = client.get_task_by_id(clean_id)
             if res and isinstance(res, dict) and res.get('data'):
                 return success_response(data=res.get('data'), message="Task details fetched successfully")
+        except IlyncRateLimitException:
+            raise
         except Exception:
             pass
 
-        from apps.common.task_scope import get_user_authorized_tasks
-        scoped_data = get_user_authorized_tasks(user=user, request=request)
+        scoped_data = get_user_authorized_tasks(user=user, request=request, size=10)
         results = scoped_data.get('results', []) if isinstance(scoped_data, dict) else []
         matched = next((t for t in results if str(t.get('id')) == str(task_id) or str(t.get('taskCode')) == str(task_id) or str(t.get('id')).startswith(clean_id)), None)
 
@@ -745,54 +747,97 @@ class IlyncTaskDetailView(IlyncBaseView):
 
 class IlyncTaskExecutionView(IlyncBaseView):
     def get(self, request, task_id):
+        import sys
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from apps.common.task_scope import is_task_authorized_for_user, has_reflected_execution_data
+        from apps.common.ttl_cache import shared_ttl_get, shared_ttl_set, ttl_get, ttl_set
+        from apps.integrations.exceptions import IlyncNotFoundException, IlyncRateLimitException
+
         user = request.user if request.user and request.user.is_authenticated else None
-        from apps.common.task_scope import is_task_authorized_for_user
 
         # Verify user authorization strictly
         if not is_task_authorized_for_user(user, task_id, request=request):
             return Response({"success": False, "message": "Task execution not found or unauthorized"}, status=status.HTTP_404_NOT_FOUND)
 
         clean_id = str(task_id).replace('_route_', '').split('_')[0]
+        req_user_id = (request.query_params.get('userId') or request.query_params.get('user_id') or '').strip().lower()
+        is_block_mode = str(request.query_params.get('mode') or '').strip().lower() == 'block'
+        is_testing = 'test' in sys.argv or getattr(settings, 'TESTING', False)
+        force_refresh = (
+            is_testing
+            or str(request.query_params.get('refresh', '')).lower() in ('1', 'true')
+            or str(request.query_params.get('nocache', '')).lower() in ('1', 'true')
+        )
+
+        exec_agg_key = f"task_exec_agg:{clean_id}:{req_user_id}:{is_block_mode}"
+        exec_agg_stale_key = f"{exec_agg_key}:stale"
+        if not force_refresh:
+            cached_agg = shared_ttl_get(exec_agg_key) or ttl_get(exec_agg_key)
+            if cached_agg is not None:
+                return success_response(data=cached_agg, message="Task execution details fetched successfully")
+
         client = IlyncClient(request=request)
+        rate_limited = False
 
-        # Enforce task_type security check (FIBER_TRENCHING_DUCTING_TASK only)
-        try:
-            t_detail = client.get_task_by_id(clean_id)
-            if t_detail and isinstance(t_detail, dict) and t_detail.get('data'):
-                task_data = t_detail.get('data')
-                ttype = str(task_data.get('taskType') or task_data.get('task_type') or '').upper()
-                if ttype and ttype != 'FIBER_TRENCHING_DUCTING_TASK' and 'TRENCH' not in ttype and 'DUCT' not in ttype:
-                    return Response(
-                        {"success": False, "message": "Access denied: Depth View execution details are only available for Trenching and Ducting tasks"},
-                        status=status.HTTP_403_FORBIDDEN
-                    )
-        except Exception as te:
-            print(f"[IlyncTaskExecutionView] Task type check skipped for {task_id}: {te}")
-
-        # 1. Fetch direct execution
-        direct_exec = None
-        try:
-            res = client.get_task_execution(clean_id)
-            if res and isinstance(res, dict) and res.get('data'):
-                direct_exec = res.get('data')
-        except Exception as e:
-            print(f"[IlyncTaskExecutionView] Error fetching direct execution for {task_id}: {e}")
-
-        # 2. Fetch task detail to inspect parentTaskId and hierarchy
+        # 1. Single task detail lookup (reused for taskType check, parentTaskId, and fallback)
         task_detail = None
         try:
-            t_res = client.get_task_detail(clean_id)
-            if t_res and isinstance(t_res, dict):
-                task_detail = t_res.get('data') or t_res
-        except Exception as fallback_e:
-            print(f"[IlyncTaskExecutionView] Detail lookup failed for {task_id}: {fallback_e}")
+            t_detail = client.get_task_by_id(clean_id)
+            if t_detail and isinstance(t_detail, dict):
+                task_detail = t_detail.get('data') or t_detail
+                if isinstance(task_detail, dict):
+                    ttype = str(task_detail.get('taskType') or task_detail.get('task_type') or '').upper()
+                    if ttype and ttype != 'FIBER_TRENCHING_DUCTING_TASK' and 'TRENCH' not in ttype and 'DUCT' not in ttype:
+                        return Response(
+                            {"success": False, "message": "Access denied: Depth View execution details are only available for Trenching and Ducting tasks"},
+                            status=status.HTTP_403_FORBIDDEN
+                        )
+        except IlyncRateLimitException:
+            rate_limited = True
+        except IlyncNotFoundException:
+            pass
+        except Exception as te:
+            logger.warning("[IlyncTaskExecutionView] Task detail lookup error for %s: %s", task_id, te)
+
+        # 2. Fetch direct execution for requested task
+        direct_exec = None
+        if not rate_limited:
+            try:
+                res = client.get_task_execution(clean_id)
+                if res and isinstance(res, dict) and res.get('data'):
+                    direct_exec = res.get('data')
+            except IlyncRateLimitException:
+                rate_limited = True
+            except IlyncNotFoundException:
+                pass
+            except Exception as e:
+                logger.warning("[IlyncTaskExecutionView] Error fetching direct execution for %s: %s", task_id, e)
 
         if not direct_exec and isinstance(task_detail, dict) and task_detail.get('taskExecution'):
             direct_exec = task_detail.get('taskExecution')
 
-        # 3. Collect related segment task IDs (sibling segments under same parent route, and child tasks)
-        related_task_ids = []
-        if isinstance(task_detail, dict):
+        target_owner_id = req_user_id
+        if not target_owner_id and not is_block_mode and isinstance(task_detail, dict):
+            snap = task_detail.get('assigneeSnapshot') or {}
+            target_owner_id = str(snap.get('userId') or snap.get('id') or task_detail.get('assignedTo') or '').strip().lower()
+
+        def _matches_owner(item):
+            if not target_owner_id or is_block_mode or not isinstance(item, dict):
+                return True
+            r_snap = item.get('assigneeSnapshot') if isinstance(item.get('assigneeSnapshot'), dict) else {}
+            r_uid = str(r_snap.get('userId') or r_snap.get('id') or item.get('assignedTo') or item.get('userId') or '').strip().lower()
+            r_name = str(r_snap.get('name') or item.get('assigneeName') or '').strip().lower()
+            if r_uid:
+                return r_uid == target_owner_id or target_owner_id in r_name
+            if r_name and target_owner_id not in r_name:
+                return False
+            return True
+
+        # 3. Collect only reflected & owner-matching sibling/child segments without redundant per-sibling detail calls
+        related_candidates = []
+        seen_related_ids = {clean_id}
+        if isinstance(task_detail, dict) and not rate_limited:
             parent_id = task_detail.get('parentTaskId')
             if parent_id:
                 try:
@@ -800,73 +845,100 @@ class IlyncTaskExecutionView(IlyncBaseView):
                     children = c_res.get('data', []) if isinstance(c_res, dict) else []
                     if isinstance(children, list):
                         for c in children:
-                            cid = c.get('id') or c.get('_id')
-                            if cid and cid != clean_id and cid not in related_task_ids:
-                                related_task_ids.append(cid)
+                            if not isinstance(c, dict):
+                                continue
+                            cid = str(c.get('id') or c.get('_id') or '')
+                            if not cid or cid in seen_related_ids:
+                                continue
+                            seen_related_ids.add(cid)
+                            if _matches_owner(c) and has_reflected_execution_data(c, require_explicit_activity=False):
+                                related_candidates.append(c)
+                except IlyncRateLimitException:
+                    rate_limited = True
                 except Exception as pe:
-                    print(f"[IlyncTaskExecutionView] Error checking sibling segments for {task_id}: {pe}")
+                    logger.warning("[IlyncTaskExecutionView] Error checking sibling segments for %s: %s", task_id, pe)
 
-            # Check direct children if clean_id is a route or project
-            try:
-                c_res = client.get_task_children(clean_id)
-                children = c_res.get('data', []) if isinstance(c_res, dict) else []
-                if isinstance(children, list):
-                    for c in children:
-                        cid = c.get('id') or c.get('_id')
-                        if cid and cid not in related_task_ids:
-                            related_task_ids.append(cid)
-                            try:
-                                sub_res = client.get_task_children(cid)
-                                sub_c = sub_res.get('data', []) if isinstance(sub_res, dict) else []
-                                if isinstance(sub_c, list):
-                                    for sc in sub_c:
-                                        scid = sc.get('id') or sc.get('_id')
-                                        if scid and scid not in related_task_ids:
-                                            related_task_ids.append(scid)
-                            except Exception:
-                                pass
-            except Exception as ce:
-                print(f"[IlyncTaskExecutionView] Error checking children for {task_id}: {ce}")
+            # Check direct children only if task itself has no direct execution telemetry or is a container
+            rs = task_detail.get('routeSnapshot') if isinstance(task_detail.get('routeSnapshot'), dict) else {}
+            is_segment_leaf = str(rs.get('level') or '').upper() == 'SEGMENT' or task_detail.get('depth') == 2
+            if not direct_exec and not is_segment_leaf and not rate_limited:
+                try:
+                    c_res = client.get_task_children(clean_id)
+                    children = c_res.get('data', []) if isinstance(c_res, dict) else []
+                    if isinstance(children, list):
+                        for c in children:
+                            if not isinstance(c, dict):
+                                continue
+                            cid = str(c.get('id') or c.get('_id') or '')
+                            if not cid or cid in seen_related_ids:
+                                continue
+                            seen_related_ids.add(cid)
+                            c_rs = c.get('routeSnapshot') if isinstance(c.get('routeSnapshot'), dict) else {}
+                            c_is_leaf = str(c_rs.get('level') or '').upper() == 'SEGMENT' or c.get('depth') == 2 or not c.get('totalSegments')
+                            if c_is_leaf:
+                                if _matches_owner(c) and has_reflected_execution_data(c, require_explicit_activity=False):
+                                    related_candidates.append(c)
+                            elif len(related_candidates) < 15 and not rate_limited:
+                                try:
+                                    sub_res = client.get_task_children(cid)
+                                    sub_c = sub_res.get('data', []) if isinstance(sub_res, dict) else []
+                                    if isinstance(sub_c, list):
+                                        for sc in sub_c:
+                                            if not isinstance(sc, dict):
+                                                continue
+                                            scid = str(sc.get('id') or sc.get('_id') or '')
+                                            if not scid or scid in seen_related_ids:
+                                                continue
+                                            seen_related_ids.add(scid)
+                                            if _matches_owner(sc) and has_reflected_execution_data(sc, require_explicit_activity=False):
+                                                related_candidates.append(sc)
+                                except IlyncRateLimitException:
+                                    rate_limited = True
+                                    break
+                                except Exception:
+                                    pass
+                except IlyncRateLimitException:
+                    rate_limited = True
+                except Exception as ce:
+                    logger.warning("[IlyncTaskExecutionView] Error checking children for %s: %s", task_id, ce)
 
-        # Enforce user isolation: do not merge sibling segments from other users unless block mode
-        req_user_id = (request.query_params.get('userId') or request.query_params.get('user_id') or '').strip().lower()
-        is_block_mode = str(request.query_params.get('mode') or '').strip().lower() == 'block'
-        target_owner_id = req_user_id
-        if not target_owner_id and not is_block_mode and isinstance(task_detail, dict):
-            snap = task_detail.get('assigneeSnapshot') or {}
-            target_owner_id = str(snap.get('userId') or snap.get('id') or task_detail.get('assignedTo') or '').strip().lower()
-
-        # Fetch executions for related segments
         exec_list = []
         if direct_exec:
             exec_list.append(direct_exec)
 
-        for rid in related_task_ids:
-            try:
-                rd_res = client.get_task_detail(rid)
-                rd_data = rd_res.get('data') or rd_res if isinstance(rd_res, dict) else {}
-                if target_owner_id and not is_block_mode and isinstance(rd_data, dict):
-                    r_snap = rd_data.get('assigneeSnapshot') or {}
-                    r_uid = str(r_snap.get('userId') or r_snap.get('id') or rd_data.get('assignedTo') or '').strip().lower()
-                    r_name = str(r_snap.get('name') or rd_data.get('assigneeName') or '').strip().lower()
-                    if r_uid and r_uid != target_owner_id and target_owner_id not in r_name:
-                        continue
+        # Cap extra segment execution lookups cleanly so single user map opens well inside 120/min
+        limited_candidates = related_candidates[:15]
+        if limited_candidates and not rate_limited:
+            rl_event = threading.Event()
 
-                r_exec = None
-                if isinstance(rd_data, dict) and rd_data.get('taskExecution'):
-                    r_exec = rd_data.get('taskExecution')
-                if not r_exec:
+            def _fetch_rel_exec(child_item):
+                if isinstance(child_item.get('taskExecution'), dict) and child_item.get('taskExecution'):
+                    return child_item.get('taskExecution')
+                if rl_event.is_set():
+                    return None
+                rid = str(child_item.get('id') or child_item.get('_id') or '')
+                if not rid:
+                    return None
+                try:
                     e_lookup = client.get_task_execution(rid)
                     if e_lookup and isinstance(e_lookup, dict) and e_lookup.get('data'):
-                        r_exec = e_lookup.get('data')
+                        return e_lookup.get('data')
+                except IlyncRateLimitException:
+                    rl_event.set()
+                except Exception:
+                    pass
+                return None
 
-                if r_exec and isinstance(r_exec, dict):
-                    r_fd = r_exec.get('fieldData', {}) if isinstance(r_exec, dict) else {}
-                    r_tr = r_fd.get('trenching', {}) if isinstance(r_fd, dict) else {}
-                    if r_tr.get('hddShot') or r_tr.get('pitDetails') or r_fd.get('hddShot') or r_fd.get('pitDetails'):
-                        exec_list.append(r_exec)
-            except Exception:
-                pass
+            workers = min(4, max(1, len(limited_candidates)))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                for r_exec in executor.map(_fetch_rel_exec, limited_candidates):
+                    if r_exec and isinstance(r_exec, dict):
+                        r_fd = r_exec.get('fieldData', {}) if isinstance(r_exec, dict) else {}
+                        r_tr = r_fd.get('trenching', {}) if isinstance(r_fd, dict) else {}
+                        if r_tr.get('hddShot') or r_tr.get('pitDetails') or r_fd.get('hddShot') or r_fd.get('pitDetails'):
+                            exec_list.append(r_exec)
+            if rl_event.is_set():
+                rate_limited = True
 
         if exec_list:
             base = dict(direct_exec or exec_list[0])
@@ -908,7 +980,18 @@ class IlyncTaskExecutionView(IlyncBaseView):
             base_tr['pitDetails'] = merged_pits
             base_fd['trenching'] = base_tr
             base['fieldData'] = base_fd
+            if not is_testing and not rate_limited:
+                shared_ttl_set(exec_agg_key, base, ttl_seconds=180)
+                shared_ttl_set(exec_agg_stale_key, base, ttl_seconds=86400)
+                ttl_set(exec_agg_key, base, ttl_seconds=180)
+                ttl_set(exec_agg_stale_key, base, ttl_seconds=86400)
             return success_response(data=base, message="Task execution details fetched successfully")
+
+        if rate_limited:
+            stale_agg = shared_ttl_get(exec_agg_stale_key) or ttl_get(exec_agg_stale_key)
+            if stale_agg is not None:
+                return success_response(data=stale_agg, message="Serving cached task execution (API rate limit active)")
+            raise IlyncRateLimitException("NetInfra API call limit reached (global_min: 120/60s)")
 
         if not task_detail and not direct_exec and not exec_list:
             return Response({"success": False, "message": "Task not found or unauthorized"}, status=status.HTTP_404_NOT_FOUND)

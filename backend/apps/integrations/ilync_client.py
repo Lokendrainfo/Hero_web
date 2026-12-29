@@ -292,7 +292,40 @@ class IlyncClient:
         return self.get(f"api/vendor/user/{user_id}")
 
     def get_task_by_id(self, task_id):
-        return self.get(f"api/tasks/{task_id}")
+        if not is_valid_ilync_object_id(task_id):
+            raise IlyncNotFoundException(message=f"Invalid/empty task id skipped: {task_id}")
+
+        clean_tid = str(task_id).strip()
+        use_cache = _cache_enabled_for_request(self.request)
+        cache_key = f"ilync:task_detail:{clean_tid}"
+        stale_key = f"{cache_key}:stale"
+        if use_cache:
+            from apps.common.ttl_cache import shared_ttl_get
+            cached = shared_ttl_get(cache_key)
+            if cached is not None:
+                if isinstance(cached, dict) and cached.get('_not_found'):
+                    raise IlyncNotFoundException(message=f"ILYNC resource not found at api/tasks/{clean_tid}")
+                return cached
+
+        try:
+            res = self.get(f"api/tasks/{clean_tid}")
+            if use_cache and isinstance(res, dict) and res.get('data'):
+                from apps.common.ttl_cache import shared_ttl_set
+                shared_ttl_set(cache_key, res, ttl_seconds=300)
+                shared_ttl_set(stale_key, res, ttl_seconds=86400)
+            return res
+        except IlyncNotFoundException:
+            if use_cache:
+                from apps.common.ttl_cache import shared_ttl_set
+                shared_ttl_set(cache_key, {'_not_found': True}, ttl_seconds=1800)
+            raise
+        except (IlyncRateLimitException, IlyncTimeoutException):
+            if _cache_enabled_for_request(None):
+                from apps.common.ttl_cache import shared_ttl_get
+                stale = shared_ttl_get(stale_key)
+                if isinstance(stale, dict) and stale.get('data'):
+                    return stale
+            raise
 
     def get_tasks_by_vendor(self, external_vendor_id):
         if not is_valid_ilync_object_id(external_vendor_id):
@@ -303,7 +336,41 @@ class IlyncClient:
         return self.get_task_by_id(task_id)
 
     def get_task_children(self, task_id):
-        return self.get(f"api/tasks/{task_id}/children")
+        if not is_valid_ilync_object_id(task_id):
+            raise IlyncNotFoundException(message=f"Invalid/empty task id skipped: {task_id}")
+
+        clean_tid = str(task_id).strip()
+        use_cache = _cache_enabled_for_request(self.request)
+        cache_key = f"ilync:task_children:{clean_tid}"
+        stale_key = f"{cache_key}:stale"
+        if use_cache:
+            from apps.common.ttl_cache import shared_ttl_get
+            cached = shared_ttl_get(cache_key)
+            if cached is not None:
+                if isinstance(cached, dict) and cached.get('_not_found'):
+                    raise IlyncNotFoundException(message=f"ILYNC resource not found at api/tasks/{clean_tid}/children")
+                return cached
+
+        try:
+            res = self.get(f"api/tasks/{clean_tid}/children")
+            if use_cache and isinstance(res, dict):
+                from apps.common.ttl_cache import shared_ttl_set
+                shared_ttl_set(cache_key, res, ttl_seconds=300)
+                if res.get('data'):
+                    shared_ttl_set(stale_key, res, ttl_seconds=86400)
+            return res
+        except IlyncNotFoundException:
+            if use_cache:
+                from apps.common.ttl_cache import shared_ttl_set
+                shared_ttl_set(cache_key, {'_not_found': True}, ttl_seconds=1800)
+            raise
+        except (IlyncRateLimitException, IlyncTimeoutException):
+            if _cache_enabled_for_request(None):
+                from apps.common.ttl_cache import shared_ttl_get
+                stale = shared_ttl_get(stale_key)
+                if isinstance(stale, dict) and stale.get('data') is not None:
+                    return stale
+            raise
 
     def get_task_execution(self, task_id, timeout=None):
         if not is_valid_ilync_object_id(task_id):
@@ -312,6 +379,7 @@ class IlyncClient:
         clean_tid = str(task_id).strip()
         use_cache = _cache_enabled_for_request(self.request)
         cache_key = f"ilync:task_exec:{clean_tid}"
+        stale_key = f"{cache_key}:stale"
         if use_cache:
             from apps.common.ttl_cache import shared_ttl_get
             cached = shared_ttl_get(cache_key)
@@ -328,11 +396,20 @@ class IlyncClient:
                 from apps.common.ttl_cache import shared_ttl_set
                 has_data = bool(res.get('data'))
                 shared_ttl_set(cache_key, res, ttl_seconds=300 if has_data else 600)
+                if has_data:
+                    shared_ttl_set(stale_key, res, ttl_seconds=86400)
             return res
         except IlyncNotFoundException:
             if use_cache:
                 from apps.common.ttl_cache import shared_ttl_set
                 shared_ttl_set(cache_key, {'_not_found': True}, ttl_seconds=1800)
+            raise
+        except (IlyncRateLimitException, IlyncTimeoutException):
+            if _cache_enabled_for_request(None):
+                from apps.common.ttl_cache import shared_ttl_get
+                stale = shared_ttl_get(stale_key)
+                if isinstance(stale, dict) and stale.get('data'):
+                    return stale
             raise
 
 
