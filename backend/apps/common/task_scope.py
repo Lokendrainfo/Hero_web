@@ -342,7 +342,7 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=1
             except IlyncRateLimitException as exc:
                 logger.warning("[TASK_SCOPE] get_my_tasks rate-limited: %s", exc)
                 if auth_cache_key:
-                    stale = shared_ttl_get(auth_cache_key) or ttl_get(auth_cache_key)
+                    stale = shared_ttl_get(f"{auth_cache_key}:stale") or shared_ttl_get(auth_cache_key) or ttl_get(auth_cache_key)
                     if stale:
                         logger.info("[TASK_SCOPE] Serving stale cached tasks after rate limit")
                         return stale
@@ -353,7 +353,7 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=1
                     time.sleep(0.5)
                 else:
                     if auth_cache_key:
-                        stale = shared_ttl_get(auth_cache_key) or ttl_get(auth_cache_key)
+                        stale = shared_ttl_get(f"{auth_cache_key}:stale") or shared_ttl_get(auth_cache_key) or ttl_get(auth_cache_key)
                         if stale:
                             logger.info("[TASK_SCOPE] Serving stale cached tasks after live fetch failure")
                             return stale
@@ -915,7 +915,8 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=1
             "pageSize": page_size
         }
         if auth_cache_key and not is_testing:
-            shared_ttl_set(auth_cache_key, final_payload, ttl_seconds=180)
+            shared_ttl_set(auth_cache_key, final_payload, ttl_seconds=300)
+            shared_ttl_set(f"{auth_cache_key}:stale", final_payload, ttl_seconds=86400)
         return final_payload
 
     calc_tot = len(expanded_results)
@@ -935,7 +936,8 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=1
         "pageSize": page_size
     }
     if auth_cache_key and not is_testing:
-        shared_ttl_set(auth_cache_key, final_payload, ttl_seconds=180)
+        shared_ttl_set(auth_cache_key, final_payload, ttl_seconds=300)
+        shared_ttl_set(f"{auth_cache_key}:stale", final_payload, ttl_seconds=86400)
     return final_payload
 
 
@@ -971,6 +973,7 @@ def get_filtered_trenching_tasks(user, request=None, req_state='', req_district=
     import sys
     is_testing = 'test' in sys.argv or getattr(settings, 'TESTING', False)
     filter_cache_key = f"filtered_tr_tasks:{getattr(user, 'id', 'anon')}:{req_state}:{req_district}:{req_block}"
+    filter_stale_key = f"{filter_cache_key}:stale"
     if not is_testing:
         cached = shared_ttl_get(filter_cache_key)
         if cached is not None:
@@ -982,16 +985,23 @@ def get_filtered_trenching_tasks(user, request=None, req_state='', req_district=
     max_pages = 15
 
     while page < max_pages:
-        scoped = get_user_authorized_tasks(
-            user=user,
-            request=request,
-            task_type='FIBER_TRENCHING_DUCTING_TASK',
-            page=page,
-            size=10,
-            extra_params=extra_params,
-            expand_hierarchy=False,
-            include_telemetry=False,
-        )
+        try:
+            scoped = get_user_authorized_tasks(
+                user=user,
+                request=request,
+                task_type='FIBER_TRENCHING_DUCTING_TASK',
+                page=page,
+                size=10,
+                extra_params=extra_params,
+                expand_hierarchy=False,
+                include_telemetry=False,
+            )
+        except IlyncRateLimitException:
+            if not is_testing:
+                stale = shared_ttl_get(filter_stale_key)
+                if stale is not None:
+                    return stale
+            raise
         items = scoped.get('results', []) if isinstance(scoped, dict) else []
         total_pages = scoped.get('totalPages', scoped.get('total_pages')) if isinstance(scoped, dict) else None
         if not items:
@@ -1110,8 +1120,13 @@ def get_filtered_trenching_tasks(user, request=None, req_state='', req_district=
         "currentPage": 0,
         "pageSize": len(expanded) or 10,
     }
-    if not is_testing and not rate_limited_event.is_set():
-        shared_ttl_set(filter_cache_key, payload, ttl_seconds=180)
+    if not is_testing and not rate_limited_event.is_set() and expanded:
+        shared_ttl_set(filter_cache_key, payload, ttl_seconds=300)
+        shared_ttl_set(filter_stale_key, payload, ttl_seconds=86400)
+    elif rate_limited_event.is_set() and not is_testing:
+        stale = shared_ttl_get(filter_stale_key)
+        if stale is not None and len(stale.get('results', [])) >= len(expanded):
+            return stale
     return payload
 
 
@@ -1219,8 +1234,8 @@ def is_task_authorized_for_user(user, task_id, request=None):
         except Exception:
             pass
 
-    # 3. Fallback: check against full authorized task list
-    scoped_res = get_user_authorized_tasks(user=user, request=request, task_type='ALL', page=0, size=100)
+    # 3. Fallback: check against authorized task list (lightweight root check)
+    scoped_res = get_user_authorized_tasks(user=user, request=request, task_type='ALL', page=0, size=10, expand_hierarchy=False, include_telemetry=False)
     task_list = scoped_res.get('results', []) if isinstance(scoped_res, dict) else []
 
     for t in task_list:

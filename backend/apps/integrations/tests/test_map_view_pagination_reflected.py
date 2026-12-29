@@ -411,3 +411,32 @@ class MapViewPaginationAndReflectedDataTests(TestCase):
         self.assertEqual(mock_get_exec.call_args.args[0], "seg-sadecha-p1")
         ids = [t["id"] for t in res.data["data"]["results"]]
         self.assertIn("seg-sadecha-p1", ids)
+
+    @patch("apps.common.task_scope.get_user_authorized_tasks")
+    @patch("apps.integrations.ilync_client.IlyncClient.get_task_execution")
+    def test_map_view_caps_uncached_telemetry_calls_to_25_per_request(
+        self, mock_get_exec, mock_get_auth_tasks
+    ):
+        segs = [
+            {
+                "id": f"seg-cap-{i:03d}",
+                "depth": 2,
+                "status": "PARTIALLY_SAVED",
+                "updatedAt": f"2026-12-{(i % 28) + 1:02d}T10:00:00Z",
+                "routeSnapshot": {"level": "SEGMENT"},
+                "locationSnapshot": {"state": "RAJASTHAN", "district": "BARMER", "blockName": "AADEL"},
+                "assigneeSnapshot": {"userId": f"u-{i}", "name": f"User {i}"},
+            }
+            for i in range(35)
+        ]
+        mock_get_auth_tasks.return_value = {"results": segs, "totalElements": 10, "totalPages": 1}
+        mock_get_exec.return_value = {"success": True, "data": {"fieldData": {"trenching": {"hddShot": []}}}}
+
+        req = self.factory.get("/api/v1/integrations/tasks/map-view-executions/?page=0&size=10")
+        force_authenticate(req, user=self.admin_user)
+        res = IlyncMapViewExecutionsView.as_view()(req)
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertLessEqual(mock_get_exec.call_count, 25)
+        for i in range(35):
+            ttl_delete(f"task_exec:seg-cap-{i:03d}")

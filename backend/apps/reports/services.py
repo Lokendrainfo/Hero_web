@@ -1219,16 +1219,9 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                             all_unique_tasks[tid] = item
 
         if not all_unique_tasks and not (has_explicit_vendor_scope and not target_ext_vids):
-            # Fallback to get_user_authorized_tasks (e.g. for testing environments or mocks)
-            scoped = get_user_authorized_tasks(
-                user=user,
-                task_type='FIBER_TRENCHING_DUCTING_TASK',
-                page=0,
-                size=500,
-                expand_hierarchy=True,
-                include_telemetry=True
-            )
-            tasks = scoped.get('results', []) if isinstance(scoped, dict) else []
+            # Fallback to 10-task paginated shared task fetcher instead of 500-task burst
+            from apps.machines.hdd_shots import _fetch_all_trenching_tasks_paginated
+            tasks, _ = _fetch_all_trenching_tasks_paginated(force_refresh=False)
         else:
             # Parallel fetch execution telemetry for segment / trenching tasks
             from apps.integrations.exceptions import IlyncNotFoundException

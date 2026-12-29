@@ -1361,7 +1361,22 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
 
         u_id = getattr(user, 'id', 'anon') if user else 'anon'
         fallback_cache_key = f"map_view_exec_fb:{u_id}:{page}:{size}:{req_state}:{req_district}:{req_block}:{req_user}"
+        fallback_stale_key = f"{fallback_cache_key}:stale"
+        global_fallback_key = f"map_view_exec_fb:global:{page}:{size}:{req_state}:{req_district}:{req_block}:{req_user}"
         latest_fallback_key = f"map_view_exec_fb:{u_id}:latest"
+
+        def _get_any_fallback():
+            cached = (
+                shared_ttl_get(fallback_cache_key)
+                or ttl_get(fallback_cache_key)
+                or shared_ttl_get(fallback_stale_key)
+                or ttl_get(fallback_stale_key)
+            )
+            if not cached and not has_geo_or_user_filter and not (extra_params.get('vendor_id') or extra_params.get('vendor')):
+                cached = shared_ttl_get(global_fallback_key)
+            if not cached and page == 0 and not has_geo_or_user_filter:
+                cached = shared_ttl_get(latest_fallback_key) or ttl_get(latest_fallback_key)
+            return cached
 
         # 1. Fetch authorized hierarchy WITHOUT telemetry upfront (all matching roots when filtered, 10-task page otherwise)
         try:
@@ -1387,9 +1402,7 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                 )
         except IlyncRateLimitException as exc:
             logger.warning("[map-view-executions] Rate limit reached: %s", exc)
-            cached_data = shared_ttl_get(fallback_cache_key) or ttl_get(fallback_cache_key)
-            if not cached_data and page == 0 and not has_geo_or_user_filter:
-                cached_data = shared_ttl_get(latest_fallback_key) or ttl_get(latest_fallback_key)
+            cached_data = _get_any_fallback()
             if cached_data:
                 logger.info("[map-view-executions] Serving fallback cached tasks after rate limit")
                 return success_response(
@@ -1399,9 +1412,7 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
             raise
         except Exception as exc:
             logger.error("[map-view-executions] Error fetching authorized tasks: %s", exc, exc_info=True)
-            cached_data = shared_ttl_get(fallback_cache_key) or ttl_get(fallback_cache_key)
-            if not cached_data and page == 0 and not has_geo_or_user_filter:
-                cached_data = shared_ttl_get(latest_fallback_key) or ttl_get(latest_fallback_key)
+            cached_data = _get_any_fallback()
             if cached_data:
                 logger.info("[map-view-executions] Serving fallback cached tasks after upstream error")
                 return success_response(
@@ -1518,6 +1529,8 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                 )
 
         # 4. Fetch & Prune Telemetry ONLY for relevant leaf tasks that reflect execution data
+        # Prioritize most recently updated segments & cap live uncached calls to <= 25 per request
+        # so one cold page load never exceeds 60/min execution cap or 120/min global cap.
         seg_candidates = [
             t for t in enriched_tasks
             if isinstance(t, dict) and (
@@ -1527,11 +1540,38 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                 or not t.get('totalSegments')
             ) and has_reflected_execution_data(t, require_explicit_activity=True)
         ]
+        seg_candidates.sort(
+            key=lambda item: str(item.get('updatedAt') or item.get('lastModified') or item.get('createdAt') or ''),
+            reverse=True,
+        )
 
         client = IlyncClient(request=request)
         telemetry_calls_count = 0
+        telemetry_budget_lock = threading.Lock()
+        MAX_LIVE_TELEM_CALLS_PER_REQ = 25
         t_telemetry_start = time.time()
         rate_limited_event = threading.Event()
+
+        def _attach_pruned_exec(task_obj, exec_dict):
+            task_obj['taskExecution'] = exec_dict
+            latest_iso = resolve_latest_task_timestamp(task_obj, exec_dict)
+            if latest_iso:
+                task_obj['updatedAt'] = latest_iso
+                task_obj['lastModified'] = latest_iso
+            fd = exec_dict.get('fieldData') if isinstance(exec_dict.get('fieldData'), dict) else {}
+            tr = fd.get('trenching') if isinstance(fd.get('trenching'), dict) else fd
+            mach = tr.get('trenchingMachineDetails') if isinstance(tr, dict) and isinstance(tr.get('trenchingMachineDetails'), dict) else {}
+            if mach:
+                if mach.get('machineId') and not task_obj.get('machineId'):
+                    task_obj['machineId'] = mach.get('machineId')
+                if mach.get('machineName') and not task_obj.get('machineName'):
+                    task_obj['machineName'] = mach.get('machineName')
+                task_obj['trenchingMachineDetails'] = mach
+            shots = tr.get('hddShot') if isinstance(tr, dict) else []
+            if isinstance(shots, list) and len(shots) > 0:
+                tot_m = sum(float(s.get('tentativeShotLength') or 0) for s in shots if isinstance(s, dict))
+                if tot_m > 0:
+                    task_obj['coveredLengthKm'] = round(tot_m / 1000.0, 3)
 
         def fetch_and_attach_exec(task_obj):
             nonlocal telemetry_calls_count
@@ -1542,67 +1582,46 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
                 return
 
             exec_cache_key = f"task_exec:{tid}"
+            exec_stale_key = f"{exec_cache_key}:stale"
             cached_exec = shared_ttl_get(exec_cache_key)
             if cached_exec is not None:
                 if isinstance(cached_exec, dict) and not (cached_exec.get('_not_found') or cached_exec.get('_empty')):
-                    task_obj['taskExecution'] = cached_exec
-                    latest_iso = resolve_latest_task_timestamp(task_obj, cached_exec)
-                    if latest_iso:
-                        task_obj['updatedAt'] = latest_iso
-                        task_obj['lastModified'] = latest_iso
-                    fd = cached_exec.get('fieldData') if isinstance(cached_exec.get('fieldData'), dict) else {}
-                    tr = fd.get('trenching') if isinstance(fd.get('trenching'), dict) else fd
-                    mach = tr.get('trenchingMachineDetails') if isinstance(tr, dict) and isinstance(tr.get('trenchingMachineDetails'), dict) else {}
-                    if mach:
-                        if mach.get('machineId') and not task_obj.get('machineId'):
-                            task_obj['machineId'] = mach.get('machineId')
-                        if mach.get('machineName') and not task_obj.get('machineName'):
-                            task_obj['machineName'] = mach.get('machineName')
-                        task_obj['trenchingMachineDetails'] = mach
+                    _attach_pruned_exec(task_obj, cached_exec)
                 return
 
-            if rate_limited_event.is_set():
+            with telemetry_budget_lock:
+                over_budget = telemetry_calls_count >= MAX_LIVE_TELEM_CALLS_PER_REQ
+                if not over_budget:
+                    telemetry_calls_count += 1
+
+            if rate_limited_event.is_set() or over_budget:
+                stale_exec = shared_ttl_get(exec_stale_key)
+                if isinstance(stale_exec, dict) and not (stale_exec.get('_not_found') or stale_exec.get('_empty')):
+                    _attach_pruned_exec(task_obj, stale_exec)
                 return
 
-            telemetry_calls_count += 1
             try:
                 e_res = client.get_task_execution(tid, timeout=(2.0, 4.0))
                 raw_exec = e_res.get('data') if isinstance(e_res, dict) else None
                 if raw_exec and isinstance(raw_exec, dict):
                     pruned = prune_execution_telemetry(raw_exec)
-                    shared_ttl_set(exec_cache_key, pruned, ttl_seconds=300)
-                    task_obj['taskExecution'] = pruned
-
-                    latest_iso = resolve_latest_task_timestamp(task_obj, pruned)
-                    if latest_iso:
-                        task_obj['updatedAt'] = latest_iso
-                        task_obj['lastModified'] = latest_iso
-
-                    # Machine details from pruned / raw
-                    fd = pruned.get('fieldData') if isinstance(pruned.get('fieldData'), dict) else {}
-                    tr = fd.get('trenching') if isinstance(fd.get('trenching'), dict) else fd
-                    mach = tr.get('trenchingMachineDetails') if isinstance(tr, dict) and isinstance(tr.get('trenchingMachineDetails'), dict) else {}
-                    if mach:
-                        if mach.get('machineId') and not task_obj.get('machineId'):
-                            task_obj['machineId'] = mach.get('machineId')
-                        if mach.get('machineName') and not task_obj.get('machineName'):
-                            task_obj['machineName'] = mach.get('machineName')
-                        task_obj['trenchingMachineDetails'] = mach
-
-                    # Calculate covered length if shots are present
-                    shots = tr.get('hddShot') if isinstance(tr, dict) else []
-                    if isinstance(shots, list) and len(shots) > 0:
-                        tot_m = sum(float(s.get('tentativeShotLength') or 0) for s in shots if isinstance(s, dict))
-                        if tot_m > 0:
-                            task_obj['coveredLengthKm'] = round(tot_m / 1000.0, 3)
+                    shared_ttl_set(exec_cache_key, pruned, ttl_seconds=600)
+                    shared_ttl_set(exec_stale_key, pruned, ttl_seconds=86400)
+                    _attach_pruned_exec(task_obj, pruned)
                 else:
                     shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
             except IlyncRateLimitException:
                 rate_limited_event.set()
+                stale_exec = shared_ttl_get(exec_stale_key)
+                if isinstance(stale_exec, dict) and not (stale_exec.get('_not_found') or stale_exec.get('_empty')):
+                    _attach_pruned_exec(task_obj, stale_exec)
                 logger.warning("[map-view-executions] Rate limit reached during telemetry fan-out; stopping remaining calls cleanly")
             except IlyncNotFoundException:
                 shared_ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=1800)
             except Exception as exc:
+                stale_exec = shared_ttl_get(exec_stale_key)
+                if isinstance(stale_exec, dict) and not (stale_exec.get('_not_found') or stale_exec.get('_empty')):
+                    _attach_pruned_exec(task_obj, stale_exec)
                 logger.warning("[map-view-executions] Error fetching execution for tid=%s: %s", tid, type(exc).__name__)
 
         if seg_candidates:
@@ -1645,7 +1664,10 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
         }
         if reflected_tasks:
             shared_ttl_set(fallback_cache_key, final_payload, ttl_seconds=1800)
-            shared_ttl_set(latest_fallback_key, final_payload, ttl_seconds=1800)
+            shared_ttl_set(fallback_stale_key, final_payload, ttl_seconds=86400)
+            if not (extra_params.get('vendor_id') or extra_params.get('vendor')):
+                shared_ttl_set(global_fallback_key, final_payload, ttl_seconds=86400)
+            shared_ttl_set(latest_fallback_key, final_payload, ttl_seconds=86400)
             ttl_set(fallback_cache_key, final_payload, ttl_seconds=1800)
 
         return success_response(
@@ -2202,7 +2224,7 @@ class IlyncTrenchingDashboardSummaryView(IlyncBaseView):
             request=request,
             task_type='FIBER_TRENCHING_DUCTING_TASK',
             page=0,
-            size=50,
+            size=10,
             extra_params=extra_params,
             expand_hierarchy=True,
             include_telemetry=True
