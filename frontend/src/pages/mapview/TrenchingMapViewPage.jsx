@@ -76,6 +76,7 @@ export const TrenchingMapViewPage = () => {
   const [totalPages, setTotalPages] = useState(1);
   const [totalElements, setTotalElements] = useState(0);
   const [rateLimitedNotice, setRateLimitedNotice] = useState(false);
+  const [geoSeedExecutions, setGeoSeedExecutions] = useState([]);
   const hasLoadedExecutionsRef = useRef(false);
 
   // Filters State
@@ -266,7 +267,20 @@ export const TrenchingMapViewPage = () => {
       }
     });
 
-    setNormalizedExecutions(Array.from(userExecMap.values()));
+    const nextList = Array.from(userExecMap.values());
+    setNormalizedExecutions(nextList);
+    setGeoSeedExecutions(prev => {
+      const seen = new Set(prev.map(x => `${(x.state || '').toUpperCase()}_${(x.district || '').toUpperCase()}`));
+      const additions = [];
+      nextList.forEach(item => {
+        const k = `${(item.state || '').toUpperCase()}_${(item.district || '').toUpperCase()}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          additions.push({ state: item.state, district: item.district });
+        }
+      });
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
   }, [selectedDate]);
 
   const fetchHddData = useCallback(async (targetPage = page) => {
@@ -284,6 +298,12 @@ export const TrenchingMapViewPage = () => {
     };
     if (selectedVendorId && selectedVendorId !== 'all') {
       params.vendor_id = selectedVendorId;
+    }
+    if (selectedState && selectedState !== 'ALL') {
+      params.state = selectedState;
+    }
+    if (selectedDistrict && selectedDistrict !== 'ALL' && selectedDistrict !== 'OTHER') {
+      params.district = selectedDistrict;
     }
     try {
       // Fetch reflected execution tasks via 10-task backend pagination (respects shared cache & rate limits)
@@ -313,12 +333,12 @@ export const TrenchingMapViewPage = () => {
       setLoading(false);
       setIsBackgroundLoading(false);
     }
-  }, [page, selectedVendorId, processAndSetExecutions]);
+  }, [page, selectedVendorId, selectedState, selectedDistrict, processAndSetExecutions]);
 
   useEffect(() => {
     fetchHddData(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedVendorId]);
+  }, [selectedVendorId, selectedState, selectedDistrict]);
 
   useEffect(() => {
     if (rawTasksList && rawTasksList.length > 0) {
@@ -327,15 +347,21 @@ export const TrenchingMapViewPage = () => {
   }, [selectedDate, processAndSetExecutions, rawTasksList]);
 
 
-  // Memoized available states dynamically
+  // Memoized available states dynamically (retains discovered options across filter switches)
   const availableStates = useMemo(() => {
-    return getAvailableStates(normalizedExecutions, isAdvanceUser && assignedCircle ? assignedCircle : null);
-  }, [normalizedExecutions, isAdvanceUser, assignedCircle]);
+    return getAvailableStates(
+      geoSeedExecutions.length > 0 ? geoSeedExecutions : normalizedExecutions,
+      isAdvanceUser && assignedCircle ? assignedCircle : null
+    );
+  }, [geoSeedExecutions, normalizedExecutions, isAdvanceUser, assignedCircle]);
 
-  // Memoized available districts dynamically
+  // Memoized available districts dynamically (retains discovered options across filter switches)
   const availableDistricts = useMemo(() => {
-    return getAvailableDistricts(selectedState, normalizedExecutions);
-  }, [normalizedExecutions, selectedState]);
+    return getAvailableDistricts(
+      selectedState,
+      geoSeedExecutions.length > 0 ? geoSeedExecutions : normalizedExecutions
+    );
+  }, [geoSeedExecutions, selectedState, normalizedExecutions]);
 
   // Memoized filtered executions by selectedState & selectedDistrict
   const filteredExecutions = useMemo(() => {

@@ -671,7 +671,7 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
         if (Number(t[k] || 0) > 0) return true;
       }
       const st = String(t.status || t.taskStage || '').trim().toUpperCase();
-      if (['IN_PROGRESS', 'WIP', 'STARTED', 'EXECUTION_STARTED', 'COMPLETED', 'SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'PARTIALLY_COMPLETED', 'DONE'].includes(st)) {
+      if (['IN_PROGRESS', 'WIP', 'STARTED', 'EXECUTION_STARTED', 'COMPLETED', 'SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'PARTIALLY_COMPLETED', 'PARTIALLY_SAVED', 'DONE'].includes(st)) {
         return true;
       }
       if (['PENDING', 'NOT_STARTED', 'UNASSIGNED', 'DRAFT', 'NEW', 'OPEN', 'CREATED', 'ASSIGNED', 'CANCELLED'].includes(st)) {
@@ -1058,7 +1058,11 @@ export const HddExecutionMapPage = ({ isBharatNetMap: isBharatNetMapProp } = {})
         // Fast path: when a concrete task/execution ID is in the URL, load that task directly first (~2 API calls)
         if (cleanId && cleanId !== 'block' && cleanId !== 'user') {
           const directTask = await resolveExecutionData(cleanId);
-          if (directTask && (directTask.shots?.length || directTask.pits?.length || directTask.depthPoints?.length)) {
+          const targetCheckDate = dateParam || selectedDate;
+          const directForDate = (directTask && targetCheckDate)
+            ? filterHddExecutionByDate(directTask, targetCheckDate)
+            : directTask;
+          if (directForDate && (directForDate.shots?.length || directForDate.pits?.length || directForDate.depthPoints?.length)) {
             tasks = [directTask];
           }
         }

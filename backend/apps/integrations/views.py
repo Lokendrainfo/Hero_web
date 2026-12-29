@@ -1322,6 +1322,7 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
         from concurrent.futures import ThreadPoolExecutor
         from apps.common.task_scope import (
             get_user_authorized_tasks,
+            get_filtered_trenching_tasks,
             resolve_latest_task_timestamp,
             has_reflected_execution_data,
         )
@@ -1341,6 +1342,17 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
         except (TypeError, ValueError):
             size = 10
 
+        req_state = (q_params.get('state') or q_params.get('circle') or '').strip().lower()
+        req_district = (q_params.get('district') or '').strip().lower()
+        req_block = (q_params.get('block') or q_params.get('blockName') or '').strip().lower()
+        req_user = (q_params.get('userId') or q_params.get('user_id') or q_params.get('user') or q_params.get('userName') or '').strip().lower()
+        has_geo_or_user_filter = bool(
+            (req_state and req_state != 'all')
+            or (req_district and req_district not in ('all', 'other'))
+            or (req_block and req_block not in ('all', 'other'))
+            or (req_user and req_user != 'all')
+        )
+
         extra_params = {
             k: v for k, v in q_params.items()
             if k not in ['page', 'size', 'taskType', 'task_type', 'telemetry', 'include_telemetry', 'refresh', 'nocache']
@@ -1348,25 +1360,35 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
         extra_params['live'] = 'true'
 
         u_id = getattr(user, 'id', 'anon') if user else 'anon'
-        fallback_cache_key = f"map_view_exec_fb:{u_id}:{page}:{size}"
+        fallback_cache_key = f"map_view_exec_fb:{u_id}:{page}:{size}:{req_state}:{req_district}:{req_block}:{req_user}"
         latest_fallback_key = f"map_view_exec_fb:{u_id}:latest"
 
-        # 1. Fetch 10 authorized root tasks and hierarchy WITHOUT telemetry upfront (fast)
+        # 1. Fetch authorized hierarchy WITHOUT telemetry upfront (all matching roots when filtered, 10-task page otherwise)
         try:
-            scoped_data = get_user_authorized_tasks(
-                user=user,
-                request=request,
-                task_type='FIBER_TRENCHING_DUCTING_TASK',
-                page=page,
-                size=size,
-                extra_params=extra_params,
-                expand_hierarchy=True,
-                include_telemetry=False
-            )
+            if has_geo_or_user_filter:
+                scoped_data = get_filtered_trenching_tasks(
+                    user=user,
+                    request=request,
+                    req_state=req_state,
+                    req_district=req_district,
+                    req_block=req_block,
+                    extra_params=extra_params,
+                )
+            else:
+                scoped_data = get_user_authorized_tasks(
+                    user=user,
+                    request=request,
+                    task_type='FIBER_TRENCHING_DUCTING_TASK',
+                    page=page,
+                    size=size,
+                    extra_params=extra_params,
+                    expand_hierarchy=True,
+                    include_telemetry=False
+                )
         except IlyncRateLimitException as exc:
             logger.warning("[map-view-executions] Rate limit reached: %s", exc)
             cached_data = shared_ttl_get(fallback_cache_key) or ttl_get(fallback_cache_key)
-            if not cached_data and page == 0:
+            if not cached_data and page == 0 and not has_geo_or_user_filter:
                 cached_data = shared_ttl_get(latest_fallback_key) or ttl_get(latest_fallback_key)
             if cached_data:
                 logger.info("[map-view-executions] Serving fallback cached tasks after rate limit")
@@ -1378,7 +1400,7 @@ class IlyncMapViewExecutionsView(IlyncBaseView):
         except Exception as exc:
             logger.error("[map-view-executions] Error fetching authorized tasks: %s", exc, exc_info=True)
             cached_data = shared_ttl_get(fallback_cache_key) or ttl_get(fallback_cache_key)
-            if not cached_data and page == 0:
+            if not cached_data and page == 0 and not has_geo_or_user_filter:
                 cached_data = shared_ttl_get(latest_fallback_key) or ttl_get(latest_fallback_key)
             if cached_data:
                 logger.info("[map-view-executions] Serving fallback cached tasks after upstream error")

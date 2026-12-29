@@ -24,7 +24,7 @@ UNSTARTED_EXECUTION_STATUSES = {
 ACTIVE_EXECUTION_STATUSES = {
     'IN_PROGRESS', 'WIP', 'STARTED', 'EXECUTION_STARTED', 'COMPLETED',
     'SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'PARTIALLY_COMPLETED', 'PARTIAL',
-    'DONE', 'PENDING_APPROVAL', 'EXECUTION_COMPLETED'
+    'PARTIALLY_SAVED', 'DONE', 'PENDING_APPROVAL', 'EXECUTION_COMPLETED'
 }
 
 
@@ -937,6 +937,182 @@ def get_user_authorized_tasks(user, request=None, task_type=None, page=0, size=1
     if auth_cache_key and not is_testing:
         shared_ttl_set(auth_cache_key, final_payload, ttl_seconds=180)
     return final_payload
+
+
+def _root_matches_geo_filters(t, req_state='', req_district='', req_block=''):
+    """Return True unless the root task explicitly specifies a different state/district/block."""
+    if not isinstance(t, dict):
+        return False
+    loc = t.get('locationSnapshot') if isinstance(t.get('locationSnapshot'), dict) else (t.get('location') if isinstance(t.get('location'), dict) else {})
+    r_state = str(t.get('state') or t.get('circle') or loc.get('state') or loc.get('circle') or '').strip().lower()
+    r_district = str(t.get('district') or loc.get('district') or '').strip().lower()
+    r_block = str(t.get('block') or t.get('blockName') or loc.get('blockName') or loc.get('block') or '').strip().lower()
+
+    if req_state and req_state != 'all' and r_state:
+        if req_state not in r_state and r_state not in req_state:
+            return False
+    if req_district and req_district not in ('all', 'other') and r_district:
+        if req_district != r_district and req_district not in r_district:
+            return False
+    if req_block and req_block not in ('all', 'other') and r_block:
+        clean_req = req_block.replace('-boq', '').replace('-block', '').strip()
+        clean_b = r_block.replace('-boq', '').replace('-block', '').strip()
+        if not (req_block == r_block or clean_req == clean_b or (clean_req in clean_b and len(clean_req) >= 3)):
+            return False
+    return True
+
+
+def get_filtered_trenching_tasks(user, request=None, req_state='', req_district='', req_block='', extra_params=None):
+    """
+    Scan 10-task root pages for FIBER_TRENCHING_DUCTING_TASK, pre-filter matching roots
+    by state/district/block BEFORE expanding children, and return all matching hierarchy tasks
+    across pages without wasting upstream calls on unrelated blocks/circles.
+    """
+    import sys
+    is_testing = 'test' in sys.argv or getattr(settings, 'TESTING', False)
+    filter_cache_key = f"filtered_tr_tasks:{getattr(user, 'id', 'anon')}:{req_state}:{req_district}:{req_block}"
+    if not is_testing:
+        cached = shared_ttl_get(filter_cache_key)
+        if cached is not None:
+            return cached
+
+    matching_roots = []
+    seen_root_ids = set()
+    page = 0
+    max_pages = 15
+
+    while page < max_pages:
+        scoped = get_user_authorized_tasks(
+            user=user,
+            request=request,
+            task_type='FIBER_TRENCHING_DUCTING_TASK',
+            page=page,
+            size=10,
+            extra_params=extra_params,
+            expand_hierarchy=False,
+            include_telemetry=False,
+        )
+        items = scoped.get('results', []) if isinstance(scoped, dict) else []
+        total_pages = scoped.get('totalPages', scoped.get('total_pages')) if isinstance(scoped, dict) else None
+        if not items:
+            break
+
+        for r in items:
+            if not isinstance(r, dict):
+                continue
+            rid = str(r.get('id') or r.get('taskCode') or '')
+            if rid and rid in seen_root_ids:
+                continue
+            if rid:
+                seen_root_ids.add(rid)
+            if _root_matches_geo_filters(r, req_state=req_state, req_district=req_district, req_block=req_block):
+                matching_roots.append(r)
+
+        if total_pages is not None:
+            try:
+                if page + 1 >= int(total_pages):
+                    break
+            except (TypeError, ValueError):
+                break
+        else:
+            break
+        page += 1
+
+    # Expand Level 1 & Level 2 children ONLY for matching roots
+    client = IlyncClient(request=request)
+    rate_limited_event = threading.Event()
+
+    def fetch_children_for(tasks_list):
+        def fetch_one(t):
+            tid = t.get('id')
+            if not tid:
+                return []
+            rs = t.get('routeSnapshot') if isinstance(t.get('routeSnapshot'), dict) else {}
+            lvl = str(rs.get('level') or '').strip().upper()
+            if lvl == 'SEGMENT' or t.get('depth') == 2:
+                return []
+            ckey = f"task_children:{tid}"
+            if not is_testing:
+                cached_c = shared_ttl_get(ckey)
+                if cached_c is not None:
+                    return cached_c
+            if rate_limited_event.is_set():
+                return []
+            try:
+                c_res = client.get_task_children(tid)
+                c_data = c_res.get('data', []) if isinstance(c_res, dict) else []
+                if not is_testing:
+                    shared_ttl_set(ckey, c_data, ttl_seconds=600)
+                return c_data
+            except IlyncRateLimitException:
+                rate_limited_event.set()
+                return []
+            except Exception:
+                return []
+
+        workers = min(6, max(1, len(tasks_list))) if tasks_list else 1
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            return list(executor.map(fetch_one, tasks_list))
+
+    l1_lists = fetch_children_for(matching_roots)
+    l1_flat = [c for sub in l1_lists for c in (sub or []) if isinstance(c, dict)]
+    l2_lists = fetch_children_for(l1_flat) if l1_flat else []
+
+    expanded = []
+    seen_ids = set()
+
+    def _add_task(t, p_vid=None, p_vname=None, p_loc=None):
+        tid = str(t.get('id') or t.get('taskCode') or '')
+        if tid and tid in seen_ids:
+            return None, None, None
+        if tid:
+            seen_ids.add(tid)
+        loc = t.get('locationSnapshot') or t.get('location') or p_loc or {}
+        if not t.get('circle') and loc.get('circle'):
+            t['circle'] = loc.get('circle')
+        if not t.get('district') and loc.get('district'):
+            t['district'] = loc.get('district')
+        if not t.get('block') and (loc.get('blockName') or loc.get('block')):
+            t['block'] = loc.get('blockName') or loc.get('block')
+        if not t.get('state') and (loc.get('state') or loc.get('circle')):
+            t['state'] = loc.get('state') or loc.get('circle')
+        if not t.get('location') and loc:
+            t['location'] = loc
+        v_snap = t.get('vendorSnapshot') if isinstance(t.get('vendorSnapshot'), dict) else {}
+        eff_vid = str(t.get('vendorId') or v_snap.get('vendorId') or v_snap.get('id') or p_vid or '').strip() or None
+        eff_vname = t.get('vendorName') or v_snap.get('partnerName') or v_snap.get('name') or p_vname
+        if eff_vid:
+            t['vendorId'] = eff_vid
+        if eff_vname:
+            t['vendorName'] = eff_vname
+        expanded.append(t)
+        return eff_vid, eff_vname, loc
+
+    l1_idx = 0
+    for i, root in enumerate(matching_roots):
+        r_vid, r_vname, r_loc = _add_task(root)
+        for l1 in (l1_lists[i] if i < len(l1_lists) else []):
+            if not isinstance(l1, dict):
+                continue
+            l1_vid, l1_vname, l1_loc = _add_task(l1, r_vid, r_vname, r_loc)
+            l2_sub = l2_lists[l1_idx] if l1_idx < len(l2_lists) else []
+            l1_idx += 1
+            for l2 in (l2_sub or []):
+                if isinstance(l2, dict):
+                    _add_task(l2, l1_vid, l1_vname, l1_loc)
+
+    payload = {
+        "results": expanded,
+        "content": expanded,
+        "total": len(expanded),
+        "totalElements": len(expanded),
+        "totalPages": 1 if expanded else 0,
+        "currentPage": 0,
+        "pageSize": len(expanded) or 10,
+    }
+    if not is_testing and not rate_limited_event.is_set():
+        shared_ttl_set(filter_cache_key, payload, ttl_seconds=180)
+    return payload
 
 
 def is_task_authorized_for_user(user, task_id, request=None):

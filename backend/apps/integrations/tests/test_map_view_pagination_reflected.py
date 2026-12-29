@@ -123,7 +123,7 @@ class MapViewPaginationAndReflectedDataTests(TestCase):
         from django.test import override_settings
         from apps.common.ttl_cache import shared_ttl_delete
 
-        key = f"map_view_exec_fb:{self.admin_user.id}:0:10"
+        key = f"map_view_exec_fb:{self.admin_user.id}:0:10::::"
         cached_payload = {
             "results": [{"id": "cached-seg-1", "district": "BARMER"}],
             "total": 1,
@@ -263,7 +263,7 @@ class MapViewPaginationAndReflectedDataTests(TestCase):
     ):
         from apps.integrations.views import IlyncTaskExecutionView
 
-        tid = "6b290c66ff6a27f9ffeb2abd"
+        tid = "6b290c66ff6a27f9ff00test"
         mock_get_by_id.return_value = {
             "success": True,
             "data": {
@@ -309,7 +309,7 @@ class MapViewPaginationAndReflectedDataTests(TestCase):
         from apps.common.ttl_cache import shared_ttl_delete
         from apps.integrations.ilync_client import IlyncClient
 
-        tid = "6b290c66ff6a27f9ffeb2abd"
+        tid = "6b290c66ff6a27f9ff00test"
         mock_client_get.side_effect = [
             {"success": True, "data": {"id": tid, "taskType": "FIBER_TRENCHING_DUCTING_TASK"}},
             {"success": True, "data": {"fieldData": {"trenching": {"hddShot": [{"hddShotSerialNo": "S-STALE"}]}}}},
@@ -338,3 +338,76 @@ class MapViewPaginationAndReflectedDataTests(TestCase):
                     shared_ttl_delete(f"ilync:task_{suffix}:{tid}:stale")
                     ttl_delete(f"ilync:task_{suffix}:{tid}")
                     ttl_delete(f"ilync:task_{suffix}:{tid}:stale")
+
+    def test_partially_saved_counts_as_reflected_execution(self):
+        seg = {"id": "seg-ps-1", "status": "PARTIALLY_SAVED"}
+        self.assertTrue(has_reflected_execution_data(seg, require_explicit_activity=True))
+        self.assertTrue(has_reflected_execution_data(seg, require_explicit_activity=False))
+
+    @patch("apps.integrations.ilync_client.IlyncClient.get_task_execution")
+    @patch("apps.integrations.ilync_client.IlyncClient.get_task_children")
+    @patch("apps.common.task_scope.get_user_authorized_tasks")
+    def test_block_filter_scans_10_task_root_pages_and_expands_only_matching_block(
+        self, mock_get_auth_tasks, mock_get_children, mock_get_exec
+    ):
+        # Page 0 has MOLASAR; Page 1 has AADEL -> both must be scanned at root level,
+        # and ONLY AADEL expands children and fetches execution telemetry.
+        def auth_side_effect(**kwargs):
+            p = kwargs.get("page", 0)
+            self.assertEqual(kwargs.get("size"), 10)
+            self.assertFalse(kwargs.get("expand_hierarchy"))
+            if p == 0:
+                return {
+                    "results": [
+                        {"id": "root-molasar", "depth": 0, "block": "MOLASAR", "district": "NAGAUR", "state": "RAJASTHAN"}
+                    ],
+                    "totalPages": 2,
+                }
+            return {
+                "results": [
+                    {"id": "root-aadel-p1", "depth": 0, "block": "AADEL", "district": "BARMER", "state": "RAJASTHAN"}
+                ],
+                "totalPages": 2,
+            }
+
+        mock_get_auth_tasks.side_effect = auth_side_effect
+        mock_get_children.return_value = {
+            "success": True,
+            "data": [
+                {
+                    "id": "seg-sadecha-p1",
+                    "depth": 2,
+                    "status": "PARTIALLY_SAVED",
+                    "block": "AADEL",
+                    "district": "BARMER",
+                    "state": "RAJASTHAN",
+                    "routeSnapshot": {"level": "SEGMENT"},
+                    "assigneeSnapshot": {"userId": "u1", "name": "Raju"},
+                }
+            ],
+        }
+        mock_get_exec.return_value = {
+            "success": True,
+            "data": {
+                "fieldData": {
+                    "trenching": {
+                        "hddShot": [{"tentativeShotLength": 150}],
+                    }
+                }
+            },
+        }
+
+        req = self.factory.get(
+            "/api/v1/integrations/tasks/map-view-executions/?state=RAJASTHAN&district=BARMER&block=AADEL&page=0&size=10"
+        )
+        force_authenticate(req, user=self.admin_user)
+        res = IlyncMapViewExecutionsView.as_view()(req)
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        # Only root-aadel-p1 expanded children; MOLASAR root skipped
+        self.assertEqual(mock_get_children.call_count, 1)
+        self.assertEqual(mock_get_children.call_args.args[0], "root-aadel-p1")
+        self.assertEqual(mock_get_exec.call_count, 1)
+        self.assertEqual(mock_get_exec.call_args.args[0], "seg-sadecha-p1")
+        ids = [t["id"] for t in res.data["data"]["results"]]
+        self.assertIn("seg-sadecha-p1", ids)
