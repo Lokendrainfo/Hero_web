@@ -1089,14 +1089,15 @@ def prune_execution_telemetry(exec_data):
                     if dp_altitude is None and clean_img:
                         dp_altitude = clean_img.get('altitude')
 
+                    raw_dm_img = dp.get('depthoMeterImage') if isinstance(dp.get('depthoMeterImage'), dict) else {}
                     pruned_dps.append({
                         'id': dp.get('id') or dp.get('depthPointId'),
                         'depth': dp.get('depth'),
-                        'latitude': dp.get('latitude'),
-                        'longitude': dp.get('longitude'),
+                        'latitude': dp.get('latitude') if dp.get('latitude') is not None else raw_dm_img.get('latitude'),
+                        'longitude': dp.get('longitude') if dp.get('longitude') is not None else raw_dm_img.get('longitude'),
                         'accuracy': dp_accuracy,
                         'altitude': dp_altitude,
-                        'capturedAt': dp.get('capturedAt') or dp.get('createdAt') or dp.get('depthCaptureStartTime'),
+                        'capturedAt': dp.get('capturedAt') or dp.get('createdAt') or dp.get('depthCaptureStartTime') or raw_dm_img.get('capturedAt'),
                         'depthCaptureStartTime': dp.get('depthCaptureStartTime'),
                         'depthCaptureEndTime': dp.get('depthCaptureEndTime'),
                         'depthoMeterImage': clean_img

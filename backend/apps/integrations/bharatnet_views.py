@@ -1,6 +1,8 @@
 import re
 import logging
+import threading
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
 from django.conf import settings
@@ -11,13 +13,25 @@ from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.renderers import JSONRenderer
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
-from apps.common.task_scope import get_user_authorized_tasks
-from apps.common.ttl_cache import ttl_get, ttl_set
+from apps.common.task_scope import get_user_authorized_tasks, has_reflected_execution_data
+from apps.common.ttl_cache import (
+    shared_ttl_get,
+    shared_ttl_set,
+    ttl_get,
+    ttl_set,
+)
 from .bharatnet_auth import BharatNetBasicAuthentication
 from .bharatnet_token import generate_bharatnet_live_token, verify_bharatnet_live_token
+from .exceptions import IlyncNotFoundException, IlyncRateLimitException
 from .ilync_client import IlyncClient
+from .views import prune_execution_telemetry
 
 logger = logging.getLogger(__name__)
+
+TD_HIERARCHY_CACHE_KEY = "bharatnet_td_hierarchy_tasks_v1"
+TD_HIERARCHY_STALE_KEY = f"{TD_HIERARCHY_CACHE_KEY}:stale"
+TD_HIERARCHY_TTL = 300
+TD_RESPONSE_TTL = 180
 
 # Indian Standard Time (UTC+05:30)
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -202,35 +216,179 @@ class BharatNetTDMonitoringView(APIView):
             force_refresh = True
 
         cache_key = f"bharatnet_td:{req_circle_upper}:{district_param}:{block_param}:{user_param}:{raw_date_param}:{date_from_param}:{date_to_param}:{include_extra}"
+        stale_cache_key = f"{cache_key}:stale"
         if not force_refresh:
-            cached_res = ttl_get(cache_key)
+            cached_res = shared_ttl_get(cache_key) or ttl_get(cache_key)
             if cached_res is not None:
                 return Response(cached_res, status=status.HTTP_200_OK)
 
-        # 5. Fetch live task hierarchy directly using existing architecture
-        extra_params = {
-            'live': 'true',
-            'telemetry': 'true'
-        }
-
+        # 5. Fetch 10-task paginated hierarchy WITHOUT telemetry first, sharing cache across workers
         is_bharatnet_service = (
             getattr(request.user, 'role', '') == 'BHARATNET_SERVICE'
             or getattr(request.user, 'username', '') == 'bharatnet_service'
         )
         task_user_scope = None if is_bharatnet_service else request.user
+        scope_tag = "bharatnet" if is_bharatnet_service else f"u_{getattr(request.user, 'id', 'anon')}"
+        hierarchy_cache_key = f"{TD_HIERARCHY_CACHE_KEY}:{scope_tag}"
+        hierarchy_stale_key = f"{TD_HIERARCHY_STALE_KEY}:{scope_tag}"
 
-        scoped_tasks = get_user_authorized_tasks(
-            user=task_user_scope,
-            request=request,
-            task_type='FIBER_TRENCHING_DUCTING_TASK',
-            page=0,
-            size=500,
-            extra_params=extra_params,
-            expand_hierarchy=True,
-            include_telemetry=True
-        )
+        tasks = None
+        rate_limited = False
+        had_hierarchy_error = False
 
-        tasks = scoped_tasks.get('results', []) if isinstance(scoped_tasks, dict) else []
+        if not force_refresh and not is_testing:
+            tasks = shared_ttl_get(hierarchy_cache_key) or ttl_get(hierarchy_cache_key)
+
+        if tasks is None:
+            collected = []
+            seen_tids = set()
+            page = 0
+            max_pages = 15
+            extra_params = {'live': 'true'}
+
+            while page < max_pages:
+                try:
+                    scoped_tasks = get_user_authorized_tasks(
+                        user=task_user_scope,
+                        request=request,
+                        task_type='FIBER_TRENCHING_DUCTING_TASK',
+                        page=page,
+                        size=10,
+                        extra_params=extra_params,
+                        expand_hierarchy=True,
+                        include_telemetry=False,
+                    )
+                except IlyncRateLimitException as exc:
+                    logger.warning("[T&D API] Rate limit reached fetching hierarchy page=%d: %s", page, exc)
+                    rate_limited = True
+                    had_hierarchy_error = True
+                    break
+                except Exception as exc:
+                    logger.warning("[T&D API] Error fetching hierarchy page=%d: %s", page, exc)
+                    had_hierarchy_error = True
+                    break
+
+                page_results = scoped_tasks.get('results', []) if isinstance(scoped_tasks, dict) else []
+                total_pages = scoped_tasks.get('totalPages', scoped_tasks.get('total_pages')) if isinstance(scoped_tasks, dict) else None
+
+                if not page_results:
+                    break
+
+                for item in page_results:
+                    if not isinstance(item, dict):
+                        continue
+                    tid = str(item.get('id') or item.get('taskCode') or '')
+                    if tid and tid in seen_tids:
+                        continue
+                    if tid:
+                        seen_tids.add(tid)
+                    collected.append(item)
+
+                if total_pages is not None:
+                    try:
+                        if page + 1 >= int(total_pages):
+                            break
+                    except (TypeError, ValueError):
+                        break
+                else:
+                    break
+
+                page += 1
+
+            if (rate_limited or had_hierarchy_error) and not collected:
+                stale_res = shared_ttl_get(stale_cache_key) or ttl_get(stale_cache_key)
+                if stale_res is not None:
+                    return Response(stale_res, status=status.HTTP_200_OK)
+                stale_tasks = shared_ttl_get(hierarchy_stale_key) or ttl_get(hierarchy_stale_key)
+                if isinstance(stale_tasks, list) and stale_tasks:
+                    collected = stale_tasks
+
+            if collected and not rate_limited and not had_hierarchy_error and not is_testing:
+                shared_ttl_set(hierarchy_cache_key, collected, ttl_seconds=TD_HIERARCHY_TTL)
+                shared_ttl_set(hierarchy_stale_key, collected, ttl_seconds=86400)
+                ttl_set(hierarchy_cache_key, collected, ttl_seconds=TD_HIERARCHY_TTL)
+                ttl_set(hierarchy_stale_key, collected, ttl_seconds=86400)
+
+            tasks = collected
+
+        # Work on shallow copies so request-specific telemetry doesn't mutate shared cached lists unexpectedly
+        tasks = [dict(t) for t in (tasks or []) if isinstance(t, dict)]
+
+        # Track available circles before filtering by requested circle
+        all_circles_from_tasks = set()
+        scoped_leaf_candidates = []
+        for t in tasks:
+            loc = t.get('location') or t.get('locationSnapshot') or {}
+            task_circle = str(loc.get('circle') or t.get('circle') or loc.get('state') or t.get('state') or 'RAJASTHAN').strip()
+            if task_circle:
+                all_circles_from_tasks.add(task_circle)
+            task_circle_clean = task_circle.upper()
+            task_circle_norm = CIRCLE_ALIASES.get(task_circle_clean, task_circle_clean)
+            task_district = str(loc.get('district') or t.get('district') or 'OTHER').strip()
+            task_block = str(loc.get('blockName') or loc.get('block') or t.get('block') or 'OTHER').strip()
+
+            if req_circle_upper and task_circle_clean != req_circle_upper and task_circle_norm != req_circle_upper:
+                continue
+            if district_param and task_district.upper() != district_param:
+                continue
+            if block_param and task_block.upper() != block_param:
+                continue
+
+            # Only fetch telemetry for matching circle/district/block leaf tasks with reflected activity
+            if isinstance(t.get('taskExecution'), dict) and t.get('taskExecution'):
+                continue
+            is_leaf = (
+                str((t.get('routeSnapshot') if isinstance(t.get('routeSnapshot'), dict) else {}).get('level') or '').upper() == 'SEGMENT'
+                or t.get('depth') == 2
+                or (t.get('totalSegments') == 0)
+                or not t.get('totalSegments')
+            )
+            if is_leaf and has_reflected_execution_data(t, require_explicit_activity=False):
+                scoped_leaf_candidates.append(t)
+
+        if scoped_leaf_candidates and not rate_limited:
+            client = IlyncClient(request=request)
+            rl_event = threading.Event()
+
+            def _attach_exec(task_obj):
+                tid = task_obj.get('id')
+                if not tid:
+                    return
+                exec_key = f"task_exec:{tid}"
+                if not is_testing:
+                    cached_exec = shared_ttl_get(exec_key) or ttl_get(exec_key)
+                    if cached_exec is not None:
+                        if isinstance(cached_exec, dict) and not (cached_exec.get('_not_found') or cached_exec.get('_empty')):
+                            task_obj['taskExecution'] = cached_exec
+                        return
+                if rl_event.is_set():
+                    return
+                try:
+                    e_res = client.get_task_execution(tid, timeout=(2.0, 4.0))
+                    raw_exec = e_res.get('data') if isinstance(e_res, dict) else None
+                    if isinstance(raw_exec, dict) and raw_exec:
+                        pruned = prune_execution_telemetry(raw_exec)
+                        if not is_testing:
+                            shared_ttl_set(exec_key, pruned, ttl_seconds=300)
+                            ttl_set(exec_key, pruned, ttl_seconds=300)
+                        task_obj['taskExecution'] = pruned
+                    elif not is_testing:
+                        shared_ttl_set(exec_key, {'_empty': True}, ttl_seconds=600)
+                        ttl_set(exec_key, {'_empty': True}, ttl_seconds=600)
+                except IlyncRateLimitException:
+                    rl_event.set()
+                except IlyncNotFoundException:
+                    if not is_testing:
+                        shared_ttl_set(exec_key, {'_not_found': True}, ttl_seconds=1800)
+                        ttl_set(exec_key, {'_not_found': True}, ttl_seconds=1800)
+                except Exception as exc:
+                    logger.warning("[T&D API] Execution telemetry fetch error for %s: %s", tid, type(exc).__name__)
+
+            workers = min(6, max(1, len(scoped_leaf_candidates)))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                list(executor.map(_attach_exec, scoped_leaf_candidates))
+            if rl_event.is_set():
+                rate_limited = True
 
         # 6. Extract depth captures and track available dates per circle
         hero_base_url = getattr(settings, 'HERO_PUBLIC_URL', 'https://hero.pramaanu.co.in').rstrip('/')
@@ -492,14 +650,9 @@ class BharatNetTDMonitoringView(APIView):
         else:
             message_str = f"{total_blocks_count} blocks reported captures on {effective_date_str}"
 
-        all_circles_set = set()
+        all_circles_set = set(all_circles_from_tasks)
         for k in available_dates_per_circle.keys():
             all_circles_set.add(k)
-        for t in tasks:
-            loc = t.get('location') or t.get('locationSnapshot') or {}
-            c_val = loc.get('circle') or t.get('circle') or loc.get('state') or t.get('state')
-            if c_val:
-                all_circles_set.add(str(c_val).strip())
 
         response_payload = {
             "status": "OK",
@@ -512,8 +665,16 @@ class BharatNetTDMonitoringView(APIView):
             }
         }
 
-        if not force_refresh:
-            ttl_set(cache_key, response_payload, ttl_seconds=60)
+        if (rate_limited or had_hierarchy_error) and not circles_list:
+            stale_res = shared_ttl_get(stale_cache_key) or ttl_get(stale_cache_key)
+            if stale_res is not None:
+                return Response(stale_res, status=status.HTTP_200_OK)
+
+        if not force_refresh and not rate_limited and not had_hierarchy_error:
+            shared_ttl_set(cache_key, response_payload, ttl_seconds=TD_RESPONSE_TTL)
+            shared_ttl_set(stale_cache_key, response_payload, ttl_seconds=86400)
+            ttl_set(cache_key, response_payload, ttl_seconds=TD_RESPONSE_TTL)
+            ttl_set(stale_cache_key, response_payload, ttl_seconds=86400)
 
         return Response(response_payload, status=status.HTTP_200_OK)
 

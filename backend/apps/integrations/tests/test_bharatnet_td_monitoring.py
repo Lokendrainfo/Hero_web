@@ -616,3 +616,103 @@ class BharatNetTDMonitoringTestCase(TestCase):
         self.assertEqual(res.data['date'], '2026-10-16')
         self.assertEqual(res.data['latest_available_date'], '2026-10-16')
 
+    @patch('apps.integrations.ilync_client.IlyncClient.get_task_execution')
+    @patch('apps.integrations.bharatnet_views.get_user_authorized_tasks')
+    def test_27_td_monitoring_filters_circle_and_reflected_before_telemetry_with_size_10(
+        self, mock_tasks_fn, mock_get_exec
+    ):
+        """Verify 10-task pagination & circle/reflected-only telemetry fetching."""
+        mock_tasks_fn.return_value = {
+            'results': [
+                {
+                    'id': 'rj-active-1',
+                    'depth': 2,
+                    'status': 'IN_PROGRESS',
+                    'coveredLengthKm': 0.5,
+                    'routeSnapshot': {'level': 'SEGMENT'},
+                    'location': {'circle': 'RAJASTHAN', 'district': 'BARMER', 'blockName': 'AADEL'},
+                    'assigneeName': 'Ramesh',
+                    'assigneeUserId': 'u-rj-1',
+                },
+                {
+                    'id': 'rj-unstarted-stub',
+                    'depth': 2,
+                    'status': 'NOT_STARTED',
+                    'coveredLengthKm': 0,
+                    'progressPercentage': 0,
+                    'routeSnapshot': {'level': 'SEGMENT'},
+                    'location': {'circle': 'RAJASTHAN', 'district': 'BARMER', 'blockName': 'AADEL'},
+                },
+                {
+                    'id': 'upw-other-circle',
+                    'depth': 2,
+                    'status': 'IN_PROGRESS',
+                    'coveredLengthKm': 0.9,
+                    'routeSnapshot': {'level': 'SEGMENT'},
+                    'location': {'circle': 'UPW', 'district': 'AGRA', 'blockName': 'BAH'},
+                },
+            ],
+            'totalPages': 1,
+        }
+        mock_get_exec.return_value = {
+            'success': True,
+            'data': {
+                'fieldData': {
+                    'trenching': {
+                        'trenchingMachineDetails': {'machineId': 'HDD-RJ-1'},
+                        'operatorDetails': {'name': 'Ramesh', 'id': 'u-rj-1'},
+                        'hddShot': [{
+                            'depthCapture': [{
+                                'depth': 1.85,
+                                'latitude': 25.75,
+                                'longitude': 71.39,
+                                'depthoMeterImage': {
+                                    'photoUrl': 'surveys/rj-active-1/dp-1.jpg',
+                                    'capturedAt': int(datetime(2026, 12, 29, 10, 0, 0, tzinfo=IST).timestamp() * 1000)
+                                },
+                            }]
+                        }],
+                    }
+                }
+            },
+        }
+        self.client.credentials(HTTP_AUTHORIZATION=self.basic_auth_header)
+        res = self.client.get('/api/v1/td-monitoring?circle=RAJASTHAN&date=2026-12-29')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(mock_tasks_fn.call_args.kwargs['size'], 10)
+        self.assertFalse(mock_tasks_fn.call_args.kwargs['include_telemetry'])
+        # Only rj-active-1 should call upstream get_task_execution (stub and UPW skipped)
+        self.assertEqual(mock_get_exec.call_count, 1)
+        self.assertEqual(mock_get_exec.call_args.args[0], 'rj-active-1')
+        self.assertEqual(len(res.data['results']['circles']), 1)
+        self.assertEqual(res.data['results']['circles'][0]['circle_name'], 'RAJASTHAN')
+        self.assertIn('UPW', res.data['available_circles'])
+
+    @patch('apps.integrations.bharatnet_views.get_user_authorized_tasks')
+    def test_28_td_monitoring_serves_stale_cache_on_rate_limit(self, mock_tasks_fn):
+        """Verify stale cache is served gracefully when rate-limited."""
+        from apps.common.ttl_cache import shared_ttl_set, shared_ttl_delete
+        from apps.integrations.exceptions import IlyncRateLimitException
+
+        cache_key = "bharatnet_td:RAJASTHAN::::2026-10-02:::False"
+        stale_key = f"{cache_key}:stale"
+        stale_payload = {
+            "status": "OK",
+            "message": "1 blocks reported captures on 2026-10-02",
+            "date": "2026-10-02",
+            "latest_available_date": "2026-10-02",
+            "available_circles": ["RAJASTHAN"],
+            "results": {"circles": [{"circle_name": "RAJASTHAN", "districts": []}]},
+        }
+
+        with override_settings(ILYNC_SHARED_CACHE_IN_TESTS=True):
+            try:
+                shared_ttl_set(stale_key, stale_payload, ttl_seconds=600)
+                mock_tasks_fn.side_effect = IlyncRateLimitException("rate limited")
+                self.client.credentials(HTTP_AUTHORIZATION=self.basic_auth_header)
+                res = self.client.get('/api/v1/td-monitoring/?circle=RAJASTHAN&date=2026-10-02')
+                self.assertEqual(res.status_code, status.HTTP_200_OK)
+                self.assertEqual(res.data['results']['circles'][0]['circle_name'], 'RAJASTHAN')
+            finally:
+                shared_ttl_delete(stale_key)
+

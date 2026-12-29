@@ -1,7 +1,7 @@
-from django.urls import path
+from django.urls import re_path
 from .bharatnet_views import BharatNetTDMonitoringView, BharatNetLiveViewAPIView
 
 urlpatterns = [
-    path('td-monitoring/', BharatNetTDMonitoringView.as_view(), name='bharatnet_td_monitoring'),
-    path('live-view/<str:token>/', BharatNetLiveViewAPIView.as_view(), name='bharatnet_live_view_api'),
+    re_path(r'^td-monitoring/?$', BharatNetTDMonitoringView.as_view(), name='bharatnet_td_monitoring'),
+    re_path(r'^live-view/(?P<token>[^/]+)/?$', BharatNetLiveViewAPIView.as_view(), name='bharatnet_live_view_api'),
 ]

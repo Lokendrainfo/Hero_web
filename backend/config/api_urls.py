@@ -119,16 +119,16 @@ urlpatterns = [
     path('reimbursements/', include('apps.reimbursements.reimbursement_urls')),
     path('invoices/', include('apps.reimbursements.invoice_urls')),
     # Generic T&D Monitoring Endpoint & Live View
-    path('td-monitoring/', BharatNetTDMonitoringView.as_view(), name='td_monitoring'),
-    path('live-view/<str:token>/', BharatNetLiveViewAPIView.as_view(), name='live_view_api'),
+    re_path(r'^td-monitoring/?$', BharatNetTDMonitoringView.as_view(), name='td_monitoring'),
+    re_path(r'^live-view/(?P<token>[^/]+)/?$', BharatNetLiveViewAPIView.as_view(), name='live_view_api'),
     # Machine Chassis Number-Wise Day-Wise HDD Shot Count and Shot Meters API
     re_path(r'^hdd-metrics/?$', MachineHddMetricsDayWiseView.as_view(), name='api_root_hdd_metrics'),
     re_path(r'^hdd-metrics/(?P<chassis_number>[^/]+)/?$', MachineHddMetricsDayWiseView.as_view(), name='api_root_hdd_metrics_detail'),
     # Machine Chassis Number-Wise HDD Shot Count and Shot Meters API (Cumulative Summary)
-    path('chassis-hdd-shots/', MachineChassisHddShotSummaryView.as_view(), name='api_chassis_hdd_shots'),
-    path('chassis-hdd-shots/<str:chassis_number>/', MachineChassisHddShotSummaryView.as_view(), name='api_chassis_hdd_shots_detail'),
-    path('hdd-machine-shots/', MachineChassisHddShotSummaryView.as_view(), name='api_hdd_machine_shots'),
-    path('hdd-machine-shots/<str:chassis_number>/', MachineChassisHddShotSummaryView.as_view(), name='api_hdd_machine_shots_detail'),
+    re_path(r'^chassis-hdd-shots/?$', MachineChassisHddShotSummaryView.as_view(), name='api_chassis_hdd_shots'),
+    re_path(r'^chassis-hdd-shots/(?P<chassis_number>[^/]+)/?$', MachineChassisHddShotSummaryView.as_view(), name='api_chassis_hdd_shots_detail'),
+    re_path(r'^hdd-machine-shots/?$', MachineChassisHddShotSummaryView.as_view(), name='api_hdd_machine_shots'),
+    re_path(r'^hdd-machine-shots/(?P<chassis_number>[^/]+)/?$', MachineChassisHddShotSummaryView.as_view(), name='api_hdd_machine_shots_detail'),
     # Dedicated Machine Live API route strictly rate-limited to 10 req/s
     path('ext/v1/machines/live/', MachineLiveExternalView.as_view(), name='api_ext_machines_live'),
     path('machines/live/', MachineLiveExternalView.as_view(), name='api_machines_live'),
