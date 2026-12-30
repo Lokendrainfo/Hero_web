@@ -1160,6 +1160,32 @@ class TestPartnerExclusionTests(TestCase):
         self.assertEqual(dataset['shots'][0]['shot_meters'], 150.0)
         self.assertEqual(set_calls, [])
 
+    def test_cached_task_exec_invalidates_when_updated_at_changes(self):
+        """Historical task_exec cache stays valid when updatedAt matches, and invalidates when updatedAt changes."""
+        from unittest.mock import patch
+        from apps.reports.services import _get_cached_task_exec_payload, _task_exec_cache_ttl
+
+        old_task = {'id': 't-old', 'updatedAt': '2026-12-08T10:00:00Z'}
+        self.assertEqual(_task_exec_cache_ttl(old_task), 86400)
+
+        cache_store = {
+            'task_exec:t-old': {'fieldData': {'trenching': {'hddShot': [{'id': 's1'}]}}},
+            'task_exec_meta:t-old': {'updatedAt': '2026-12-08T10:00:00Z'},
+        }
+
+        with patch('apps.reports.services.shared_ttl_get', side_effect=lambda k: cache_store.get(k)):
+            # Same updatedAt -> fresh cache hit
+            payload, resolved = _get_cached_task_exec_payload('t-old', task=old_task, allow_stale=False)
+            self.assertTrue(resolved)
+            self.assertIsNotNone(payload)
+
+            # Changed updatedAt upstream -> fresh cache invalidated so latest shots are fetched
+            updated_task = {'id': 't-old', 'updatedAt': '2026-12-30T11:00:00Z'}
+            payload2, resolved2 = _get_cached_task_exec_payload('t-old', task=updated_task, allow_stale=False)
+            self.assertFalse(resolved2)
+            self.assertIsNone(payload2)
+
+
 
 
 

@@ -142,6 +142,15 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
     fetchReport();
   }, [fetchReport]);
 
+  // Auto-refresh from cache while backend progressively warms remaining tasks
+  useEffect(() => {
+    if (!reportData?.summary?.is_partial_sync) return undefined;
+    const timer = setTimeout(() => {
+      fetchReport(false);
+    }, 15000);
+    return () => clearTimeout(timer);
+  }, [reportData?.summary?.is_partial_sync, reportData?.summary?.sync_resolved_tasks, fetchReport]);
+
   // Reset filters
   const handleResetFilters = () => {
     setStartDate('');
@@ -815,6 +824,25 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
         <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', padding: '0.75rem 1rem', borderRadius: '6px', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem' }}>
           <AlertCircle size={16} />
           <span>{error}</span>
+        </div>
+      )}
+
+      {/* Background Progressive Sync Notice */}
+      {summary?.is_partial_sync && (
+        <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', color: '#1e40af', padding: '0.6rem 1rem', borderRadius: '6px', marginBottom: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', fontSize: '0.82rem', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <RefreshCw size={14} className="animate-spin" />
+            <span>
+              Syncing remaining historical telemetry in background ({summary.sync_resolved_tasks ?? 0} / {summary.sync_total_tasks ?? 0} active tasks loaded) — updating automatically...
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => fetchReport(false)}
+            style={{ fontSize: '0.78rem', fontWeight: 600, color: '#1d4ed8', background: '#ffffff', border: '1px solid #93c5fd', borderRadius: '4px', padding: '3px 10px', cursor: 'pointer' }}
+          >
+            Check Now
+          </button>
         </div>
       )}
 

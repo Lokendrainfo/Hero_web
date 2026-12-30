@@ -1,5 +1,8 @@
 import logging
 import calendar
+import sys
+import threading
+import time
 from collections import defaultdict
 from datetime import datetime, date, timedelta, timezone
 
@@ -1170,22 +1173,56 @@ def _task_needs_execution_fetch(task):
     return True
 
 
-def _get_cached_task_exec_payload(tid, allow_stale=False):
-    """Read task execution data across shared report/client/map cache keys."""
+_SHOT_WARMER_LOCK = threading.Lock()
+_SHOT_WARMER_THREADS = {}
+
+
+def _is_testing_env():
+    from django.conf import settings
+    return 'test' in sys.argv or bool(getattr(settings, 'TESTING', False))
+
+
+def _is_recent_task(task, days=2):
+    updated_str = str(task.get('updatedAt') or task.get('lastModified') or '')[:10]
+    if len(updated_str) == 10:
+        cutoff = (date.today() - timedelta(days=days)).strftime('%Y-%m-%d')
+        return updated_str >= cutoff
+    return True
+
+
+def _get_cached_task_exec_payload(tid, task=None, allow_stale=False, force_refresh_recent=False):
+    """
+    Read task execution data across shared report/client/map cache keys.
+    Automatically invalidates fresh cache when task.updatedAt changed upstream or when
+    force_refresh_recent=True for tasks updated within the last 2 days.
+    """
     if not tid:
         return None, False
 
-    for key in (f"task_exec:{tid}", f"ilync:task_exec:{tid}", f"task_exec_pruned:{tid}"):
-        val = shared_ttl_get(key)
-        if val is None:
-            continue
-        if isinstance(val, dict):
-            if val.get('_empty') or val.get('_not_found'):
-                return None, True
-            if 'data' in val and 'success' in val and isinstance(val.get('data'), dict):
-                return val['data'], True
-            if val:
-                return val, True
+    if force_refresh_recent and task and _is_recent_task(task, days=2) and not allow_stale:
+        return None, False
+
+    task_updated = str(task.get('updatedAt') or task.get('lastModified') or '').strip() if task else ''
+    meta_stale_mismatch = False
+    if task_updated:
+        meta = shared_ttl_get(f"task_exec_meta:{tid}")
+        if isinstance(meta, dict):
+            cached_updated = str(meta.get('updatedAt') or '').strip()
+            if cached_updated and cached_updated != task_updated:
+                meta_stale_mismatch = True
+
+    if not meta_stale_mismatch:
+        for key in (f"task_exec:{tid}", f"ilync:task_exec:{tid}", f"task_exec_pruned:{tid}"):
+            val = shared_ttl_get(key)
+            if val is None:
+                continue
+            if isinstance(val, dict):
+                if val.get('_empty') or val.get('_not_found'):
+                    return None, True
+                if 'data' in val and 'success' in val and isinstance(val.get('data'), dict):
+                    return val['data'], True
+                if val:
+                    return val, True
 
     if allow_stale:
         for key in (f"task_exec:{tid}:stale", f"ilync:task_exec:{tid}:stale", f"task_exec_pruned:{tid}:stale"):
@@ -1200,13 +1237,158 @@ def _get_cached_task_exec_payload(tid, allow_stale=False):
 
 
 def _task_exec_cache_ttl(task):
-    """Use a longer fresh TTL (1h) for historical tasks unchanged for >7 days, 10m for recent ones."""
-    updated_str = str(task.get('updatedAt') or task.get('lastModified') or '')[:10]
-    if len(updated_str) == 10:
-        cutoff = (date.today() - timedelta(days=7)).strftime('%Y-%m-%d')
-        if updated_str < cutoff:
-            return 3600
+    """Keep unchanged historical tasks (>2 days old) cached for 24h; recent tasks for 10m."""
+    if not _is_recent_task(task, days=2):
+        return 86400
     return 600
+
+
+def _store_task_exec_cache(tid, task, edata):
+    exec_cache_key = f"task_exec:{tid}"
+    exec_stale_key = f"{exec_cache_key}:stale"
+    fresh_ttl = _task_exec_cache_ttl(task)
+    if isinstance(edata, dict) and edata:
+        shared_ttl_set(exec_cache_key, edata, ttl_seconds=fresh_ttl)
+        shared_ttl_set(exec_stale_key, edata, ttl_seconds=604800)
+    else:
+        shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
+    updated_val = str(task.get('updatedAt') or task.get('lastModified') or '').strip()
+    if updated_val:
+        shared_ttl_set(f"task_exec_meta:{tid}", {'updatedAt': updated_val}, ttl_seconds=604800)
+
+
+def _start_background_hdd_warmer(user_id_key, all_tasks, unresolved_tasks):
+    """
+    Progressively warms remaining uncached task executions in the background while
+    strictly respecting per-minute API rate limits, then refreshes CACHE_KEY_SHOTS.
+    """
+    if _is_testing_env() or not unresolved_tasks:
+        return
+
+    with _SHOT_WARMER_LOCK:
+        existing = _SHOT_WARMER_THREADS.get(user_id_key)
+        if existing is not None and existing.is_alive():
+            return
+
+        pending_queue = [dict(t) for t in unresolved_tasks if isinstance(t, dict) and t.get('id')]
+        tasks_snapshot = [dict(t) for t in all_tasks if isinstance(t, dict)]
+
+        def _worker():
+            from concurrent.futures import ThreadPoolExecutor
+            from apps.integrations.ilync_client import IlyncClient
+            from apps.integrations.exceptions import (
+                IlyncNotFoundException,
+                IlyncRateLimitException,
+                IlyncTimeoutException,
+            )
+            client = IlyncClient()
+            batch_size = 45
+            max_rounds = 20
+
+            try:
+                for _ in range(max_rounds):
+                    if not pending_queue:
+                        break
+                    # Wait for next 60s rate-limit slot + any 429 backoff
+                    sleep_secs = max(3.0, 61.5 - (time.time() % 60.0))
+                    time.sleep(sleep_secs)
+                    while shared_ttl_get('ilync:rl:backoff') or ttl_get('ilync:rl:backoff'):
+                        time.sleep(10.0)
+
+                    batch = pending_queue[:batch_size]
+                    del pending_queue[:batch_size]
+                    rate_hit = threading.Event()
+                    requeue = []
+
+                    def _fetch_one(t):
+                        tid = t.get('id')
+                        if not tid:
+                            return
+                        cached_exec, was_resolved = _get_cached_task_exec_payload(tid, task=t, allow_stale=False)
+                        if was_resolved:
+                            return
+                        if rate_hit.is_set():
+                            requeue.append(t)
+                            return
+                        try:
+                            e_res = client.get_task_execution(tid, timeout=(2.0, 4.0))
+                            if isinstance(e_res, dict) and e_res.get('success'):
+                                _store_task_exec_cache(tid, t, e_res.get('data') or {})
+                            else:
+                                _store_task_exec_cache(tid, t, None)
+                        except IlyncNotFoundException:
+                            shared_ttl_set(f"task_exec:{tid}", {'_not_found': True}, ttl_seconds=1800)
+                        except IlyncRateLimitException:
+                            rate_hit.set()
+                            requeue.append(t)
+                        except (IlyncTimeoutException, Exception):
+                            requeue.append(t)
+
+                    with ThreadPoolExecutor(max_workers=4) as ex:
+                        list(ex.map(_fetch_one, batch))
+
+                    if requeue:
+                        pending_queue[:0] = requeue
+
+                    # Recompile dataset from cache so UI immediately reflects newly warmed tasks
+                    _compile_hdd_shot_dataset_from_tasks(
+                        user_id_key=user_id_key,
+                        all_tasks=tasks_snapshot,
+                        pending_candidates_count=len(pending_queue),
+                        rate_limited=bool(pending_queue),
+                    )
+            except Exception as exc:
+                logger.warning("[HDD_SHOT_WARMER] Background warmer stopped: %s", exc)
+
+        th = threading.Thread(target=_worker, name=f"hdd-shot-warmer-{user_id_key}", daemon=True)
+        _SHOT_WARMER_THREADS[user_id_key] = th
+        th.start()
+
+
+def _compile_hdd_shot_dataset_from_tasks(
+    user_id_key,
+    all_tasks,
+    pending_candidates_count=0,
+    rate_limited=False,
+    excluded_vendor_ids=None,
+    ilync_machines_map=None,
+):
+    """Compile HDD shot dataset purely from task dicts + cached taskExecution payloads."""
+    if excluded_vendor_ids is None:
+        excluded_vendor_ids = _get_excluded_partner_vendor_ids()
+    if ilync_machines_map is None:
+        ilync_machines_map = get_live_ilync_machine_vendor_map()
+
+    tasks = []
+    resolved_task_ids = set()
+    total_candidates = 0
+    for item in all_tasks:
+        if not isinstance(item, dict):
+            continue
+        t = dict(item)
+        tid = t.get('id')
+        if _task_needs_execution_fetch(t):
+            total_candidates += 1
+            cached_exec, was_resolved = _get_cached_task_exec_payload(tid, task=t, allow_stale=True)
+            if was_resolved and cached_exec:
+                t['taskExecution'] = cached_exec
+                resolved_task_ids.add(str(tid))
+            elif was_resolved:
+                resolved_task_ids.add(str(tid))
+        elif isinstance(t.get('taskExecution'), dict) and t['taskExecution'] and tid:
+            resolved_task_ids.add(str(tid))
+        tasks.append(t)
+
+    return _finalize_hdd_shot_dataset(
+        user_id_key=user_id_key,
+        tasks=tasks,
+        excluded_vendor_ids=excluded_vendor_ids,
+        ilync_machines_map=ilync_machines_map,
+        resolved_task_ids=resolved_task_ids,
+        rate_limited=rate_limited,
+        total_candidates=total_candidates,
+        pending_candidates_count=pending_candidates_count,
+    )
 
 
 def build_all_hdd_shot_records(user=None, force_refresh=False):
@@ -1223,8 +1405,6 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
         'overall_summary': { ... }
     }
     """
-    import threading
-
     user_id_key = getattr(user, 'id', 'all')
     cache_key = f"{CACHE_KEY_SHOTS}_{user_id_key}"
     stale_cache_key = f"{cache_key}:stale"
@@ -1243,6 +1423,8 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
     tasks = []
     rate_limited_event = threading.Event()
     resolved_task_ids = set()
+    candidate_tasks = []
+    unresolved_candidates = []
     try:
         from apps.integrations.ilync_client import IlyncClient
         from apps.integrations.exceptions import (
@@ -1322,7 +1504,6 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                 rate_limited_event.set()
         else:
             # Filter out unstarted / container tasks and prioritize most recently updated tasks first
-            candidate_tasks = []
             skipped_tasks = []
             for t in all_unique_tasks.values():
                 if _task_needs_execution_fetch(t):
@@ -1345,7 +1526,12 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                 if not tid:
                     return t
 
-                cached_exec, was_resolved = _get_cached_task_exec_payload(tid, allow_stale=False)
+                cached_exec, was_resolved = _get_cached_task_exec_payload(
+                    tid,
+                    task=t,
+                    allow_stale=False,
+                    force_refresh_recent=force_refresh,
+                )
                 if was_resolved:
                     resolved_task_ids.add(str(tid))
                     if cached_exec:
@@ -1353,42 +1539,43 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                     return t
 
                 if rate_limited_event.is_set():
-                    stale_exec, _ = _get_cached_task_exec_payload(tid, allow_stale=True)
+                    stale_exec, _ = _get_cached_task_exec_payload(tid, task=t, allow_stale=True)
                     if stale_exec:
                         t['taskExecution'] = stale_exec
                         resolved_task_ids.add(str(tid))
+                    else:
+                        unresolved_candidates.append(t)
                     return t
 
-                exec_cache_key = f"task_exec:{tid}"
-                exec_stale_key = f"{exec_cache_key}:stale"
                 try:
                     e_res = client.get_task_execution(tid, timeout=(2.0, 4.0))
                     if isinstance(e_res, dict) and e_res.get('success'):
+                        _store_task_exec_cache(tid, t, e_res.get('data') or {})
                         edata = e_res.get('data') or {}
                         if isinstance(edata, dict) and edata:
-                            shared_ttl_set(exec_cache_key, edata, ttl_seconds=_task_exec_cache_ttl(t))
-                            shared_ttl_set(exec_stale_key, edata, ttl_seconds=86400)
                             t['taskExecution'] = edata
-                        else:
-                            shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
                         resolved_task_ids.add(str(tid))
                     else:
-                        shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
+                        _store_task_exec_cache(tid, t, None)
                         resolved_task_ids.add(str(tid))
                 except IlyncNotFoundException:
-                    shared_ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=1800)
+                    shared_ttl_set(f"task_exec:{tid}", {'_not_found': True}, ttl_seconds=1800)
                     resolved_task_ids.add(str(tid))
                 except IlyncRateLimitException:
                     rate_limited_event.set()
-                    stale_exec, _ = _get_cached_task_exec_payload(tid, allow_stale=True)
+                    stale_exec, _ = _get_cached_task_exec_payload(tid, task=t, allow_stale=True)
                     if stale_exec:
                         t['taskExecution'] = stale_exec
                         resolved_task_ids.add(str(tid))
+                    else:
+                        unresolved_candidates.append(t)
                 except (IlyncTimeoutException, Exception):
-                    stale_exec, _ = _get_cached_task_exec_payload(tid, allow_stale=True)
+                    stale_exec, _ = _get_cached_task_exec_payload(tid, task=t, allow_stale=True)
                     if stale_exec:
                         t['taskExecution'] = stale_exec
                         resolved_task_ids.add(str(tid))
+                    else:
+                        unresolved_candidates.append(t)
                 return t
 
             if candidate_tasks:
@@ -1401,6 +1588,34 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
         logger.error("[build_all_hdd_shot_records] Error fetching tasks: %s", exc)
         rate_limited_event.set()
         tasks = []
+
+    if unresolved_candidates:
+        _start_background_hdd_warmer(user_id_key, tasks, unresolved_candidates)
+
+    return _finalize_hdd_shot_dataset(
+        user_id_key=user_id_key,
+        tasks=tasks,
+        excluded_vendor_ids=excluded_vendor_ids,
+        ilync_machines_map=ilync_machines_map,
+        resolved_task_ids=resolved_task_ids,
+        rate_limited=rate_limited_event.is_set(),
+        total_candidates=len(candidate_tasks),
+        pending_candidates_count=len(unresolved_candidates),
+    )
+
+
+def _finalize_hdd_shot_dataset(
+    user_id_key,
+    tasks,
+    excluded_vendor_ids,
+    ilync_machines_map,
+    resolved_task_ids,
+    rate_limited,
+    total_candidates=0,
+    pending_candidates_count=0,
+):
+    cache_key = f"{CACHE_KEY_SHOTS}_{user_id_key}"
+    stale_cache_key = f"{cache_key}:stale"
 
     raw_shots = []
     unique_machines = {}
@@ -1693,7 +1908,7 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                     deduped_shots_map[k] = s
 
     existing_stale = shared_ttl_get(stale_cache_key) or ttl_get(stale_cache_key)
-    if rate_limited_event.is_set() and isinstance(existing_stale, dict) and existing_stale.get('shots'):
+    if rate_limited and isinstance(existing_stale, dict) and existing_stale.get('shots'):
         if not deduped_shots_map:
             logger.warning("[build_all_hdd_shot_records] Rate-limited with 0 fresh shots; serving stale dataset (%d shots)", len(existing_stale['shots']))
             return existing_stale
@@ -1815,6 +2030,8 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
     except Exception as exc:
         logger.error("[build_all_hdd_shot_records] Error adding DB machines: %s", exc)
 
+    resolved_candidates_count = max(0, total_candidates - pending_candidates_count)
+    is_partial_sync = pending_candidates_count > 0
     dataset = {
         'shots': final_shots,
         'daily_summary': daily_summary_list,
@@ -1829,19 +2046,23 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
             'total_shots': len(final_shots),
             'total_meters': total_meters,
             'total_machines': len(unique_machines),
-            'date_range': {'start': min_date, 'end': max_date}
+            'date_range': {'start': min_date, 'end': max_date},
+            'is_partial_sync': is_partial_sync,
+            'sync_total_tasks': total_candidates,
+            'sync_resolved_tasks': resolved_candidates_count,
+            'sync_pending_tasks': pending_candidates_count,
         }
     }
 
     stale_shots_count = len(existing_stale.get('shots', [])) if isinstance(existing_stale, dict) else 0
     if final_shots:
-        eff_ttl = 65 if rate_limited_event.is_set() else CACHE_TTL_SHOTS
+        eff_ttl = 90 if rate_limited else CACHE_TTL_SHOTS
         ttl_set(cache_key, dataset, ttl_seconds=eff_ttl)
         shared_ttl_set(cache_key, dataset, ttl_seconds=eff_ttl)
-        if not rate_limited_event.is_set() or len(final_shots) >= stale_shots_count:
-            ttl_set(stale_cache_key, dataset, ttl_seconds=86400)
-            shared_ttl_set(stale_cache_key, dataset, ttl_seconds=86400)
-    elif not rate_limited_event.is_set():
+        if not rate_limited or len(final_shots) >= stale_shots_count:
+            ttl_set(stale_cache_key, dataset, ttl_seconds=604800)
+            shared_ttl_set(stale_cache_key, dataset, ttl_seconds=604800)
+    elif not rate_limited:
         ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
         shared_ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
     return dataset
@@ -2207,6 +2428,7 @@ def get_hdd_shot_report_data(
         selected_report_date=sel_report_date
     )
 
+    overall_summary = dataset.get('overall_summary') or {}
     return {
         'results': paginated_records,
         'all_filtered_records': filtered,
@@ -2242,6 +2464,10 @@ def get_hdd_shot_report_data(
             'today_wip_meters': today_wip_meters,
             'total_wip_count': wip_shots_count,
             'total_historical_shots': len(all_matching_non_date),
+            'is_partial_sync': bool(overall_summary.get('is_partial_sync', False)),
+            'sync_total_tasks': int(overall_summary.get('sync_total_tasks', 0)),
+            'sync_resolved_tasks': int(overall_summary.get('sync_resolved_tasks', 0)),
+            'sync_pending_tasks': int(overall_summary.get('sync_pending_tasks', 0)),
             'date_range': {
                 'start': norm_start or (min((s['date'] for s in filtered), default=None)),
                 'end': norm_end or (max((s['date'] for s in filtered), default=None))
