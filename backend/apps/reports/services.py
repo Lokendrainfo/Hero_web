@@ -1237,9 +1237,9 @@ def _get_cached_task_exec_payload(tid, task=None, allow_stale=False, force_refre
 
 
 def _task_exec_cache_ttl(task):
-    """Keep unchanged historical tasks (>2 days old) cached for 24h; recent tasks for 10m."""
+    """Keep unchanged historical tasks (>2 days old) cached for 7d; recent tasks for 10m."""
     if not _is_recent_task(task, days=2):
-        return 86400
+        return 604800
     return 600
 
 
@@ -1249,12 +1249,12 @@ def _store_task_exec_cache(tid, task, edata):
     fresh_ttl = _task_exec_cache_ttl(task)
     if isinstance(edata, dict) and edata:
         shared_ttl_set(exec_cache_key, edata, ttl_seconds=fresh_ttl)
-        shared_ttl_set(exec_stale_key, edata, ttl_seconds=604800)
+        shared_ttl_set(exec_stale_key, edata, ttl_seconds=2592000)
     else:
         shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
     updated_val = str(task.get('updatedAt') or task.get('lastModified') or '').strip()
     if updated_val:
-        shared_ttl_set(f"task_exec_meta:{tid}", {'updatedAt': updated_val}, ttl_seconds=604800)
+        shared_ttl_set(f"task_exec_meta:{tid}", {'updatedAt': updated_val}, ttl_seconds=2592000)
 
 
 def _start_background_hdd_warmer(user_id_key, all_tasks, unresolved_tasks):
@@ -1275,6 +1275,7 @@ def _start_background_hdd_warmer(user_id_key, all_tasks, unresolved_tasks):
 
         def _worker():
             from concurrent.futures import ThreadPoolExecutor
+            from django.conf import settings
             from apps.integrations.ilync_client import IlyncClient
             from apps.integrations.exceptions import (
                 IlyncNotFoundException,
@@ -1282,19 +1283,28 @@ def _start_background_hdd_warmer(user_id_key, all_tasks, unresolved_tasks):
                 IlyncTimeoutException,
             )
             client = IlyncClient()
-            batch_size = 45
-            max_rounds = 20
+            max_rounds = 40
+            exec_cap = int(getattr(settings, 'ILYNC_MAX_EXECUTION_CALLS_PER_MINUTE', 60) or 60)
+            global_cap = int(getattr(settings, 'ILYNC_MAX_CALLS_PER_MINUTE', 120) or 120)
 
             try:
                 for _ in range(max_rounds):
                     if not pending_queue:
                         break
-                    # Wait for next 60s rate-limit slot + any 429 backoff
-                    sleep_secs = max(3.0, 61.5 - (time.time() % 60.0))
-                    time.sleep(sleep_secs)
                     while shared_ttl_get('ilync:rl:backoff') or ttl_get('ilync:rl:backoff'):
                         time.sleep(10.0)
 
+                    now_ts = time.time()
+                    slot = int(now_ts // 60)
+                    used_exec = int(shared_ttl_get(f'rl:ep_task_exec_min:{slot}') or ttl_get(f'rl:ep_task_exec_min:{slot}') or 0)
+                    used_global = int(shared_ttl_get(f'rl:global_min:{slot}') or ttl_get(f'rl:global_min:{slot}') or 0)
+                    avail = min(max(0, exec_cap - used_exec - 5), max(0, global_cap - used_global - 10))
+                    if avail <= 0:
+                        sleep_secs = max(2.0, 61.0 - (now_ts % 60.0))
+                        time.sleep(sleep_secs)
+                        continue
+
+                    batch_size = min(55, avail)
                     batch = pending_queue[:batch_size]
                     del pending_queue[:batch_size]
                     rate_hit = threading.Event()
@@ -1548,7 +1558,7 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                     return t
 
                 try:
-                    e_res = client.get_task_execution(tid, timeout=(2.0, 4.0))
+                    e_res = client.get_task_execution(tid, timeout=(3.0, 8.0))
                     if isinstance(e_res, dict) and e_res.get('success'):
                         _store_task_exec_cache(tid, t, e_res.get('data') or {})
                         edata = e_res.get('data') or {}
@@ -1579,7 +1589,7 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                 return t
 
             if candidate_tasks:
-                with ThreadPoolExecutor(max_workers=min(6, max(1, len(candidate_tasks)))) as ex:
+                with ThreadPoolExecutor(max_workers=min(10, max(1, len(candidate_tasks)))) as ex:
                     fetched_candidates = list(ex.map(fetch_exec, candidate_tasks))
                 tasks = fetched_candidates + skipped_tasks
             else:

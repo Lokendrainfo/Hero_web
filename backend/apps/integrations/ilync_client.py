@@ -35,11 +35,14 @@ def _get_concurrency_semaphore():
 def _classify_endpoint_bucket(endpoint):
     ep = str(endpoint or '').strip().lstrip('/').lower()
     if ep.startswith('api/users'):
-        return 'users', int(getattr(settings, 'ILYNC_MAX_USER_CALLS_PER_MINUTE', 30) or 30)
+        val = getattr(settings, 'ILYNC_MAX_USER_CALLS_PER_MINUTE', 30)
+        return 'users', int(30 if val is None else val)
     if ep.startswith('api/vendor'):
-        return 'vendor', int(getattr(settings, 'ILYNC_MAX_VENDOR_CALLS_PER_MINUTE', 30) or 30)
+        val = getattr(settings, 'ILYNC_MAX_VENDOR_CALLS_PER_MINUTE', 30)
+        return 'vendor', int(30 if val is None else val)
     if ep.startswith('api/task-executions'):
-        return 'task_exec', int(getattr(settings, 'ILYNC_MAX_EXECUTION_CALLS_PER_MINUTE', 60) or 60)
+        val = getattr(settings, 'ILYNC_MAX_EXECUTION_CALLS_PER_MINUTE', 0)
+        return 'task_exec', int(0 if val is None else val)
     return None, 0
 
 
@@ -64,12 +67,15 @@ def enforce_ilync_call_limit(endpoint):
         logger.warning("[ILYNC_CALL_LIMIT] Blocked %s: upstream 429 cooldown active", endpoint)
         raise IlyncRateLimitException(message="NetInfra API cooldown active after rate limit")
 
-    checks = [
-        ('global_min', int(getattr(settings, 'ILYNC_MAX_CALLS_PER_MINUTE', 120) or 120), 60),
-        ('global_hour', int(getattr(settings, 'ILYNC_MAX_CALLS_PER_HOUR', 1500) or 1500), 3600),
-        ('global_day', int(getattr(settings, 'ILYNC_MAX_CALLS_PER_DAY', 10000) or 10000), 86400),
-    ]
     cat_name, cat_limit = _classify_endpoint_bucket(endpoint)
+    if cat_name == 'task_exec' and cat_limit <= 0:
+        return
+
+    checks = [
+        ('global_min', int(getattr(settings, 'ILYNC_MAX_CALLS_PER_MINUTE', 600) or 600), 60),
+        ('global_hour', int(getattr(settings, 'ILYNC_MAX_CALLS_PER_HOUR', 10000) or 10000), 3600),
+        ('global_day', int(getattr(settings, 'ILYNC_MAX_CALLS_PER_DAY', 100000) or 100000), 86400),
+    ]
     if cat_name and cat_limit > 0:
         checks.append((f'ep_{cat_name}_min', cat_limit, 60))
 
@@ -346,7 +352,7 @@ class IlyncClient:
             if use_cache and isinstance(res, dict):
                 from apps.common.ttl_cache import shared_ttl_set
                 has_data = bool(res.get('data'))
-                shared_ttl_set(cache_key, res, ttl_seconds=300 if has_data else 600)
+                shared_ttl_set(cache_key, res, ttl_seconds=300 if has_data else 1800)
                 if has_data:
                     shared_ttl_set(stale_key, res, ttl_seconds=86400)
             return res
@@ -421,7 +427,7 @@ class IlyncClient:
             if use_cache and isinstance(res, dict):
                 from apps.common.ttl_cache import shared_ttl_set
                 has_data = bool(res.get('data'))
-                shared_ttl_set(cache_key, res, ttl_seconds=300 if has_data else 600)
+                shared_ttl_set(cache_key, res, ttl_seconds=300 if has_data else 1800)
                 if has_data:
                     shared_ttl_set(stale_key, res, ttl_seconds=86400)
             return res

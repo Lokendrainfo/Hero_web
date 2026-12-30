@@ -1166,7 +1166,7 @@ class TestPartnerExclusionTests(TestCase):
         from apps.reports.services import _get_cached_task_exec_payload, _task_exec_cache_ttl
 
         old_task = {'id': 't-old', 'updatedAt': '2026-12-08T10:00:00Z'}
-        self.assertEqual(_task_exec_cache_ttl(old_task), 86400)
+        self.assertEqual(_task_exec_cache_ttl(old_task), 604800)
 
         cache_store = {
             'task_exec:t-old': {'fieldData': {'trenching': {'hddShot': [{'id': 's1'}]}}},
