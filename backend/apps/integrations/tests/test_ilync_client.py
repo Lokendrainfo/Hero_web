@@ -224,3 +224,36 @@ class IlyncClientTestCase(TestCase):
 
         self.assertEqual(mock_request.call_count, 2)
         ttl_delete("ilync:rl:backoff")
+
+    @patch('apps.integrations.ilync_auth.IlyncAuthManager.apply_auth_headers', return_value={'Accept': 'application/json'})
+    @patch.object(requests.Session, 'request')
+    def test_get_tasks_by_vendor_caches_and_falls_back_to_stale_on_rate_limit(self, mock_request, _mock_auth):
+        from django.test import override_settings
+        from apps.common.ttl_cache import shared_ttl_delete
+        from apps.integrations.exceptions import IlyncRateLimitException
+
+        vid = '6ab5259f62ec0df071eddc04'
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"success": True, "data": [{"id": "t-1"}]}
+        mock_request.return_value = mock_resp
+
+        with override_settings(ILYNC_CLIENT_CACHE_IN_TESTS=True, ILYNC_SHARED_CACHE_IN_TESTS=True):
+            shared_ttl_delete(f'ilync:vendor_tasks:{vid}')
+            shared_ttl_delete(f'ilync:vendor_tasks:{vid}:stale')
+
+            res1 = self.client.get_tasks_by_vendor(vid)
+            res2 = self.client.get_tasks_by_vendor(vid)
+            self.assertEqual(res1['data'][0]['id'], 't-1')
+            self.assertEqual(res2['data'][0]['id'], 't-1')
+            mock_request.assert_called_once()
+
+            # Simulate fresh cache expiration + upstream rate limit -> must serve stale
+            shared_ttl_delete(f'ilync:vendor_tasks:{vid}')
+            with patch.object(self.client, 'get', side_effect=IlyncRateLimitException("rate limit")):
+                res3 = self.client.get_tasks_by_vendor(vid)
+            self.assertEqual(res3['data'][0]['id'], 't-1')
+
+            shared_ttl_delete(f'ilync:vendor_tasks:{vid}')
+            shared_ttl_delete(f'ilync:vendor_tasks:{vid}:stale')
+

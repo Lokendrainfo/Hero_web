@@ -330,7 +330,33 @@ class IlyncClient:
     def get_tasks_by_vendor(self, external_vendor_id):
         if not is_valid_ilync_object_id(external_vendor_id):
             raise IlyncNotFoundException(message=f"Invalid/local vendor id skipped: {external_vendor_id}")
-        return self.get(f"api/tasks/by-vendor/{str(external_vendor_id).strip()}")
+
+        clean_vid = str(external_vendor_id).strip()
+        use_cache = _cache_enabled_for_request(self.request)
+        cache_key = f"ilync:vendor_tasks:{clean_vid}"
+        stale_key = f"{cache_key}:stale"
+        if use_cache:
+            from apps.common.ttl_cache import shared_ttl_get
+            cached = shared_ttl_get(cache_key)
+            if cached is not None:
+                return cached
+
+        try:
+            res = self.get(f"api/tasks/by-vendor/{clean_vid}")
+            if use_cache and isinstance(res, dict):
+                from apps.common.ttl_cache import shared_ttl_set
+                has_data = bool(res.get('data'))
+                shared_ttl_set(cache_key, res, ttl_seconds=300 if has_data else 600)
+                if has_data:
+                    shared_ttl_set(stale_key, res, ttl_seconds=86400)
+            return res
+        except (IlyncRateLimitException, IlyncTimeoutException):
+            if _cache_enabled_for_request(None):
+                from apps.common.ttl_cache import shared_ttl_get
+                stale = shared_ttl_get(stale_key)
+                if isinstance(stale, dict):
+                    return stale
+            raise
 
     def get_task_detail(self, task_id):
         return self.get_task_by_id(task_id)

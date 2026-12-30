@@ -1135,6 +1135,80 @@ def get_live_ilync_machine_vendor_map():
     return ilync_map
 
 
+def _task_needs_execution_fetch(task):
+    """
+    Return True only for trenching tasks that can actually carry HDD shot execution telemetry.
+    Skips container/parent tasks (totalSegments > 0) and unstarted tasks (e.g. CREATED/PENDING)
+    so the report does not waste rate-limit budget on 1,400+ empty tasks.
+    """
+    if not isinstance(task, dict):
+        return False
+    if isinstance(task.get('taskExecution'), dict) and task['taskExecution']:
+        return False
+
+    ttype = str(task.get('taskType') or task.get('task_type') or '').upper()
+    if ttype and ttype != 'FIBER_TRENCHING_DUCTING_TASK' and 'TRENCH' not in ttype and 'DUCT' not in ttype:
+        return False
+
+    try:
+        if int(task.get('totalSegments') or 0) > 0:
+            return False
+    except (TypeError, ValueError):
+        pass
+
+    from apps.common.task_scope import UNSTARTED_EXECUTION_STATUSES
+    status_str = str(task.get('status') or task.get('taskStage') or '').strip().upper()
+    if status_str in UNSTARTED_EXECUTION_STATUSES:
+        has_explicit_shots = False
+        try:
+            has_explicit_shots = int(task.get('shotsCount') or 0) > 0
+        except (TypeError, ValueError):
+            has_explicit_shots = False
+        if not (task.get('hasExecution') or task.get('executionId') or has_explicit_shots):
+            return False
+
+    return True
+
+
+def _get_cached_task_exec_payload(tid, allow_stale=False):
+    """Read task execution data across shared report/client/map cache keys."""
+    if not tid:
+        return None, False
+
+    for key in (f"task_exec:{tid}", f"ilync:task_exec:{tid}", f"task_exec_pruned:{tid}"):
+        val = shared_ttl_get(key)
+        if val is None:
+            continue
+        if isinstance(val, dict):
+            if val.get('_empty') or val.get('_not_found'):
+                return None, True
+            if 'data' in val and 'success' in val and isinstance(val.get('data'), dict):
+                return val['data'], True
+            if val:
+                return val, True
+
+    if allow_stale:
+        for key in (f"task_exec:{tid}:stale", f"ilync:task_exec:{tid}:stale", f"task_exec_pruned:{tid}:stale"):
+            val = shared_ttl_get(key)
+            if isinstance(val, dict) and not (val.get('_empty') or val.get('_not_found')):
+                if 'data' in val and 'success' in val and isinstance(val.get('data'), dict):
+                    return val['data'], True
+                if val:
+                    return val, True
+
+    return None, False
+
+
+def _task_exec_cache_ttl(task):
+    """Use a longer fresh TTL (1h) for historical tasks unchanged for >7 days, 10m for recent ones."""
+    updated_str = str(task.get('updatedAt') or task.get('lastModified') or '')[:10]
+    if len(updated_str) == 10:
+        cutoff = (date.today() - timedelta(days=7)).strftime('%Y-%m-%d')
+        if updated_str < cutoff:
+            return 3600
+    return 600
+
+
 def build_all_hdd_shot_records(user=None, force_refresh=False):
     """
     Gathers, validates, deduplicates, and compiles all individual HDD shots
@@ -1149,8 +1223,11 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
         'overall_summary': { ... }
     }
     """
+    import threading
+
     user_id_key = getattr(user, 'id', 'all')
     cache_key = f"{CACHE_KEY_SHOTS}_{user_id_key}"
+    stale_cache_key = f"{cache_key}:stale"
     if not force_refresh:
         cached = shared_ttl_get(cache_key)
         if cached is None:
@@ -1164,8 +1241,15 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
 
     # 2. Fetch tasks with telemetry across all vendors
     tasks = []
+    rate_limited_event = threading.Event()
+    resolved_task_ids = set()
     try:
         from apps.integrations.ilync_client import IlyncClient
+        from apps.integrations.exceptions import (
+            IlyncNotFoundException,
+            IlyncRateLimitException,
+            IlyncTimeoutException,
+        )
         from concurrent.futures import ThreadPoolExecutor
         client = IlyncClient()
 
@@ -1187,8 +1271,12 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
 
         if not target_ext_vids and not has_explicit_vendor_scope:
             # Full fleet execution report: query across all live vendors
-            v_res = client.get_vendors(page=0, size=100)
-            v_list = v_res.get('data', []) if isinstance(v_res, dict) else []
+            try:
+                v_res = client.get_vendors(page=0, size=100)
+                v_list = v_res.get('data', []) if isinstance(v_res, dict) else []
+            except (IlyncRateLimitException, IlyncTimeoutException, Exception):
+                rate_limited_event.set()
+                v_list = []
             for v in v_list:
                 vid = v.get('id')
                 vname = v.get('name') or v.get('vendorName') or ''
@@ -1200,13 +1288,21 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                     target_ext_vids.append(vid)
 
         def fetch_vendor_tasks(ext_vid):
+            if rate_limited_event.is_set():
+                return []
             try:
                 res = client.get_tasks_by_vendor(ext_vid)
                 return res.get('data', []) if isinstance(res, dict) else []
+            except IlyncRateLimitException:
+                rate_limited_event.set()
+                return []
+            except IlyncTimeoutException:
+                rate_limited_event.set()
+                return []
             except Exception:
                 return []
 
-        with ThreadPoolExecutor(max_workers=min(15, max(1, len(target_ext_vids)))) as ex:
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(target_ext_vids)))) as ex:
             task_lists = list(ex.map(fetch_vendor_tasks, set(target_ext_vids))) if target_ext_vids else []
 
         all_unique_tasks = {}
@@ -1221,53 +1317,89 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
         if not all_unique_tasks and not (has_explicit_vendor_scope and not target_ext_vids):
             # Fallback to 10-task paginated shared task fetcher instead of 500-task burst
             from apps.machines.hdd_shots import _fetch_all_trenching_tasks_paginated
-            tasks, _ = _fetch_all_trenching_tasks_paginated(force_refresh=False)
+            tasks, pag_err = _fetch_all_trenching_tasks_paginated(force_refresh=False)
+            if pag_err:
+                rate_limited_event.set()
         else:
-            # Parallel fetch execution telemetry for segment / trenching tasks
-            from apps.integrations.exceptions import IlyncNotFoundException
+            # Filter out unstarted / container tasks and prioritize most recently updated tasks first
+            candidate_tasks = []
+            skipped_tasks = []
+            for t in all_unique_tasks.values():
+                if _task_needs_execution_fetch(t):
+                    candidate_tasks.append(t)
+                else:
+                    if isinstance(t.get('taskExecution'), dict) and t['taskExecution'] and t.get('id'):
+                        resolved_task_ids.add(str(t['id']))
+                    skipped_tasks.append(t)
+
+            candidate_tasks.sort(
+                key=lambda item: (
+                    str(item.get('updatedAt') or item.get('lastModified') or ''),
+                    str(item.get('id') or ''),
+                ),
+                reverse=True,
+            )
 
             def fetch_exec(t):
-                if isinstance(t.get('taskExecution'), dict) and t['taskExecution']:
-                    return t
-                ttype = str(t.get('taskType') or t.get('task_type') or '').upper()
-                if ttype and ttype != 'FIBER_TRENCHING_DUCTING_TASK' and 'TRENCH' not in ttype and 'DUCT' not in ttype:
-                    return t
-                try:
-                    if int(t.get('totalSegments') or 0) > 0:
-                        return t
-                except (TypeError, ValueError):
-                    pass
-
                 tid = t.get('id')
                 if not tid:
                     return t
-                exec_cache_key = f"task_exec:{tid}"
-                cached_exec = shared_ttl_get(exec_cache_key)
-                if cached_exec is not None:
-                    if isinstance(cached_exec, dict) and not (cached_exec.get('_empty') or cached_exec.get('_not_found')):
+
+                cached_exec, was_resolved = _get_cached_task_exec_payload(tid, allow_stale=False)
+                if was_resolved:
+                    resolved_task_ids.add(str(tid))
+                    if cached_exec:
                         t['taskExecution'] = cached_exec
                     return t
+
+                if rate_limited_event.is_set():
+                    stale_exec, _ = _get_cached_task_exec_payload(tid, allow_stale=True)
+                    if stale_exec:
+                        t['taskExecution'] = stale_exec
+                        resolved_task_ids.add(str(tid))
+                    return t
+
+                exec_cache_key = f"task_exec:{tid}"
+                exec_stale_key = f"{exec_cache_key}:stale"
                 try:
                     e_res = client.get_task_execution(tid, timeout=(2.0, 4.0))
                     if isinstance(e_res, dict) and e_res.get('success'):
                         edata = e_res.get('data') or {}
                         if isinstance(edata, dict) and edata:
-                            shared_ttl_set(exec_cache_key, edata, ttl_seconds=600)
+                            shared_ttl_set(exec_cache_key, edata, ttl_seconds=_task_exec_cache_ttl(t))
+                            shared_ttl_set(exec_stale_key, edata, ttl_seconds=86400)
                             t['taskExecution'] = edata
                         else:
                             shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
+                        resolved_task_ids.add(str(tid))
                     else:
                         shared_ttl_set(exec_cache_key, {'_empty': True}, ttl_seconds=600)
+                        resolved_task_ids.add(str(tid))
                 except IlyncNotFoundException:
                     shared_ttl_set(exec_cache_key, {'_not_found': True}, ttl_seconds=1800)
-                except Exception:
-                    pass
+                    resolved_task_ids.add(str(tid))
+                except IlyncRateLimitException:
+                    rate_limited_event.set()
+                    stale_exec, _ = _get_cached_task_exec_payload(tid, allow_stale=True)
+                    if stale_exec:
+                        t['taskExecution'] = stale_exec
+                        resolved_task_ids.add(str(tid))
+                except (IlyncTimeoutException, Exception):
+                    stale_exec, _ = _get_cached_task_exec_payload(tid, allow_stale=True)
+                    if stale_exec:
+                        t['taskExecution'] = stale_exec
+                        resolved_task_ids.add(str(tid))
                 return t
 
-            with ThreadPoolExecutor(max_workers=15) as ex:
-                tasks = list(ex.map(fetch_exec, list(all_unique_tasks.values())))
+            if candidate_tasks:
+                with ThreadPoolExecutor(max_workers=min(6, max(1, len(candidate_tasks)))) as ex:
+                    fetched_candidates = list(ex.map(fetch_exec, candidate_tasks))
+                tasks = fetched_candidates + skipped_tasks
+            else:
+                tasks = skipped_tasks
     except Exception as exc:
         logger.error("[build_all_hdd_shot_records] Error fetching tasks: %s", exc)
+        rate_limited_event.set()
         tasks = []
 
     raw_shots = []
@@ -1560,6 +1692,43 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
                 if s['date'] > existing['date'] or (s['date'] == existing['date'] and s['shot_meters'] > existing['shot_meters']):
                     deduped_shots_map[k] = s
 
+    existing_stale = shared_ttl_get(stale_cache_key) or ttl_get(stale_cache_key)
+    if rate_limited_event.is_set() and isinstance(existing_stale, dict) and existing_stale.get('shots'):
+        if not deduped_shots_map:
+            logger.warning("[build_all_hdd_shot_records] Rate-limited with 0 fresh shots; serving stale dataset (%d shots)", len(existing_stale['shots']))
+            return existing_stale
+        # Merge stale shots for tasks that were not resolved in this rate-limited run
+        for stale_s in existing_stale.get('shots', []):
+            if not isinstance(stale_s, dict):
+                continue
+            st_tid = str(stale_s.get('_task_id') or '')
+            if st_tid and st_tid in resolved_task_ids:
+                continue
+            if _is_excluded_execution_record(stale_s.get('vendor_name'), stale_s.get('vendor_id'), excluded_vendor_ids):
+                continue
+            sk = (stale_s.get('chassis_number'), st_tid, stale_s.get('shot_serial'))
+            if sk not in deduped_shots_map:
+                deduped_shots_map[sk] = dict(stale_s)
+                c_num = stale_s.get('chassis_number')
+                if c_num and c_num not in unique_machines:
+                    unique_machines[c_num] = {
+                        'chassis_number': c_num,
+                        'machine_id': stale_s.get('machine_id', c_num),
+                        'machine_pk': stale_s.get('machine_pk'),
+                        'machine_name': stale_s.get('machine_name', c_num),
+                        'vendor_id': stale_s.get('vendor_id'),
+                        'vendor_name': stale_s.get('vendor_name', 'Hero'),
+                        'circle': stale_s.get('circle', ''),
+                        'district': stale_s.get('district', ''),
+                        'block': stale_s.get('block', ''),
+                    }
+                v_id = stale_s.get('vendor_id')
+                v_name = stale_s.get('vendor_name')
+                if v_id and v_id not in unique_vendors:
+                    unique_vendors[v_id] = {'id': v_id, 'name': v_name}
+                elif v_name and v_name not in unique_vendors:
+                    unique_vendors[v_name] = {'id': v_name, 'name': v_name}
+
     deduped_shots = list(deduped_shots_map.values())
 
     # Group by (machine, partner, date) to compute daily totals for COMPLETED + WIP meters
@@ -1664,8 +1833,17 @@ def build_all_hdd_shot_records(user=None, force_refresh=False):
         }
     }
 
-    ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
-    shared_ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
+    stale_shots_count = len(existing_stale.get('shots', [])) if isinstance(existing_stale, dict) else 0
+    if final_shots:
+        eff_ttl = 65 if rate_limited_event.is_set() else CACHE_TTL_SHOTS
+        ttl_set(cache_key, dataset, ttl_seconds=eff_ttl)
+        shared_ttl_set(cache_key, dataset, ttl_seconds=eff_ttl)
+        if not rate_limited_event.is_set() or len(final_shots) >= stale_shots_count:
+            ttl_set(stale_cache_key, dataset, ttl_seconds=86400)
+            shared_ttl_set(stale_cache_key, dataset, ttl_seconds=86400)
+    elif not rate_limited_event.is_set():
+        ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
+        shared_ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
     return dataset
 
 

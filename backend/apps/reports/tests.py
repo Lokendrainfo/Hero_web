@@ -1035,6 +1035,132 @@ class TestPartnerExclusionTests(TestCase):
         self.assertTrue(Vendor.objects.filter(pk=valid_vendor.pk, name='VALID PARTNER').exists())
         self.assertTrue(Machine.objects.filter(pk=test_machine.pk).exists())
 
+    def test_build_all_hdd_shot_records_skips_unstarted_and_container_tasks(self):
+        """Only active leaf tasks trigger get_task_execution; CREATED and container tasks are skipped."""
+        from unittest.mock import patch, MagicMock
+        from apps.reports.services import build_all_hdd_shot_records, _task_needs_execution_fetch
+
+        self.assertFalse(_task_needs_execution_fetch({'id': 't-c', 'taskType': 'FIBER_TRENCHING_DUCTING_TASK', 'status': 'CREATED', 'coveredLengthKm': 44.0}))
+        self.assertFalse(_task_needs_execution_fetch({'id': 't-p', 'taskType': 'FIBER_TRENCHING_DUCTING_TASK', 'status': 'PARTIALLY_SAVED', 'totalSegments': 5}))
+        self.assertFalse(_task_needs_execution_fetch({'id': 't-b', 'taskType': 'FIBER_BLOWING_TASK', 'status': 'PARTIALLY_SAVED'}))
+        self.assertTrue(_task_needs_execution_fetch({'id': 't-a', 'taskType': 'FIBER_TRENCHING_DUCTING_TASK', 'status': 'PARTIALLY_SAVED', 'totalSegments': 0}))
+
+        mock_client = MagicMock()
+        mock_client.get_vendors.return_value = {
+            'data': [{'id': 'ext-vp-111', 'name': 'VALID PARTNER'}]
+        }
+        mock_client.get_tasks_by_vendor.return_value = {
+            'data': [
+                {'id': 'task-created-1', 'taskType': 'FIBER_TRENCHING_DUCTING_TASK', 'status': 'CREATED', 'coveredLengthKm': 25.0},
+                {'id': 'task-container-1', 'taskType': 'FIBER_TRENCHING_DUCTING_TASK', 'status': 'PARTIALLY_SAVED', 'totalSegments': 3},
+                {'id': 'task-older', 'taskType': 'FIBER_TRENCHING_DUCTING_TASK', 'status': 'PARTIALLY_SAVED', 'updatedAt': '2026-12-01T10:00:00Z'},
+                {'id': 'task-newer', 'taskType': 'FIBER_TRENCHING_DUCTING_TASK', 'status': 'PARTIALLY_SAVED', 'updatedAt': '2026-12-29T10:00:00Z'},
+            ]
+        }
+
+        def fake_exec(tid, timeout=None):
+            return {
+                'success': True,
+                'data': {
+                    'fieldData': {
+                        'trenching': {
+                            'trenchingMachineDetails': {
+                                'chassisNo': f'CH-{tid}',
+                                'vendorName': 'VALID PARTNER',
+                                'vendorId': 'ext-vp-111',
+                            },
+                            'hddShot': [
+                                {'id': f'shot-{tid}', 'hddShotSerialNo': f'HDD-{tid}', 'shotMeters': 100, 'hddStartTime': '29-12-2026 09:00:00', 'hddEndTime': '29-12-2026 10:00:00'}
+                            ],
+                        }
+                    }
+                },
+            }
+
+        mock_client.get_task_execution.side_effect = fake_exec
+
+        with patch('apps.integrations.ilync_client.IlyncClient', return_value=mock_client), \
+             patch('apps.reports.services.get_live_ilync_machine_vendor_map', return_value={}), \
+             patch('apps.reports.services.shared_ttl_get', return_value=None), \
+             patch('apps.reports.services.shared_ttl_set'):
+            dataset = build_all_hdd_shot_records(force_refresh=True)
+
+        called_ids = [c.args[0] for c in mock_client.get_task_execution.call_args_list]
+        self.assertNotIn('task-created-1', called_ids)
+        self.assertNotIn('task-container-1', called_ids)
+        self.assertEqual(set(called_ids), {'task-newer', 'task-older'})
+        self.assertEqual(len(dataset['shots']), 2)
+
+    def test_build_all_hdd_shot_records_preserves_stale_dataset_on_rate_limit(self):
+        """Rate-limited runs must never overwrite or return 0 shots when stale dataset exists."""
+        from unittest.mock import patch, MagicMock
+        from apps.integrations.exceptions import IlyncRateLimitException
+        from apps.reports.services import build_all_hdd_shot_records, CACHE_KEY_SHOTS
+
+        stale_ds = {
+            'shots': [
+                {
+                    'date': '2026-12-29',
+                    'circle': 'RAJASTHAN',
+                    'district': 'BARMER',
+                    'block': 'AADEL',
+                    'machine_id': 'A600',
+                    'machine_pk': None,
+                    'machine_name': '600202608409',
+                    'chassis_number': '600202608409',
+                    'shot_id': 'S1',
+                    'shot_serial': 'HDD-001',
+                    'shot_uid': 'task-1_HDD-001',
+                    'start_time': '09:00:00',
+                    'start_time_raw': '2026-12-29T09:00:00',
+                    'end_time': '10:00:00',
+                    'end_time_raw': '2026-12-29T10:00:00',
+                    'shot_meters': 150.0,
+                    'daily_total_meters': 150.0,
+                    'daily_shot_count': 1,
+                    'is_wip': False,
+                    'is_pending': False,
+                    'status': 'COMPLETED',
+                    'vendor_id': 'ext-vp-111',
+                    'vendor_name': 'VALID PARTNER',
+                    '_task_id': 'task-1',
+                    'shot_number': 1,
+                }
+            ],
+            'daily_summary': [],
+            'filter_options': {'machines': [], 'vendors': [], 'circles': ['RAJASTHAN'], 'districts': ['BARMER'], 'blocks': ['AADEL']},
+            'overall_summary': {'total_shots': 1, 'total_meters': 150.0, 'total_machines': 1, 'date_range': {'start': '2026-12-29', 'end': '2026-12-29'}},
+        }
+
+        mock_client = MagicMock()
+        mock_client.get_vendors.side_effect = IlyncRateLimitException("Rate limit active")
+
+        stale_key = f"{CACHE_KEY_SHOTS}_all:stale"
+
+        def fake_shared_get(key):
+            if key == stale_key:
+                return stale_ds
+            return None
+
+        set_calls = []
+
+        def fake_shared_set(key, val, ttl_seconds=300):
+            set_calls.append((key, len(val.get('shots', [])) if isinstance(val, dict) else val))
+
+        with patch('apps.integrations.ilync_client.IlyncClient', return_value=mock_client), \
+             patch('apps.reports.services.get_live_ilync_machine_vendor_map', return_value={}), \
+             patch('apps.machines.hdd_shots._fetch_all_trenching_tasks_paginated', return_value=([], True)), \
+             patch('apps.reports.services.shared_ttl_get', side_effect=fake_shared_get), \
+             patch('apps.reports.services.shared_ttl_set', side_effect=fake_shared_set), \
+             patch('apps.reports.services.ttl_get', return_value=None), \
+             patch('apps.reports.services.ttl_set'):
+            dataset = build_all_hdd_shot_records(force_refresh=True)
+
+        self.assertEqual(len(dataset['shots']), 1)
+        self.assertEqual(dataset['shots'][0]['shot_meters'], 150.0)
+        self.assertEqual(set_calls, [])
+
+
 
 
 
