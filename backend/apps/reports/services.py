@@ -826,7 +826,10 @@ def get_fleet_active_issues(target_date=None):
 def compute_daily_machine_summary_report(
     all_matching_shots,
     machines_catalog,
-    selected_report_date
+    selected_report_date,
+    include_db_fleet=True,
+    use_machine_prefix=True,
+    auto_close_breakdowns=True,
 ):
     """
     Builds the daily machine summary:
@@ -868,37 +871,39 @@ def compute_daily_machine_summary_report(
     # 1. Automatic Breakdown Integration:
     # If a machine has an active breakdown and new valid shot production is recorded on target_date,
     # automatically close the breakdown in BreakdownReport and FiberForce API.
-    auto_close_breakdowns_for_production(shots_by_machine, target_date)
+    if auto_close_breakdowns:
+        auto_close_breakdowns_for_production(shots_by_machine, target_date)
 
     # Fetch active issues map for target_date after auto-closure
-    issues_map = get_fleet_active_issues(target_date)
+    issues_map = get_fleet_active_issues(target_date) if auto_close_breakdowns else {}
 
     # 2. Build complete fleet machine catalog dynamically
     fleet = {}
-    try:
-        from apps.machines.models import Machine
-        for m in Machine.objects.all().select_related('vendor'):
-            if m.vendor and _is_excluded_execution_record(m.vendor.name, m.vendor_id, excluded_vendor_ids):
-                continue
-            c = str(m.machine_chassis_no or m.serial_number or '').strip()
-            if not c:
-                continue
-            blk = str(m.site_name or m.location_name or '').replace('-SITE', '').replace(', RJ', '').strip()
-            fleet[c] = {
-                'chassis_number': c,
-                'machine_id': m.code or (f"MAC-{c[-4:]}" if len(c) >= 4 else c),
-                'machine_pk': m.pk,
-                'machine_name': m.name or (f"A600 HDD ({c[-4:]})" if len(c) >= 4 else c),
-                'vendor_id': m.vendor_id,
-                'vendor_name': m.vendor.name if m.vendor else 'Hero',
-                'circle': 'RAJASTHAN',
-                'district': '',
-                'block': blk,
-                'status': m.status,
-                'is_online': m.is_online,
-            }
-    except Exception as exc:
-        logger.error("[compute_daily_machine_summary_report] Error loading Machine models: %s", exc)
+    if include_db_fleet:
+        try:
+            from apps.machines.models import Machine
+            for m in Machine.objects.all().select_related('vendor'):
+                if m.vendor and _is_excluded_execution_record(m.vendor.name, m.vendor_id, excluded_vendor_ids):
+                    continue
+                c = str(m.machine_chassis_no or m.serial_number or '').strip()
+                if not c:
+                    continue
+                blk = str(m.site_name or m.location_name or '').replace('-SITE', '').replace(', RJ', '').strip()
+                fleet[c] = {
+                    'chassis_number': c,
+                    'machine_id': m.code or (f"MAC-{c[-4:]}" if len(c) >= 4 else c),
+                    'machine_pk': m.pk,
+                    'machine_name': m.name or (f"A600 HDD ({c[-4:]})" if len(c) >= 4 else c),
+                    'vendor_id': m.vendor_id,
+                    'vendor_name': m.vendor.name if m.vendor else 'Hero',
+                    'circle': 'RAJASTHAN',
+                    'district': '',
+                    'block': blk,
+                    'status': m.status,
+                    'is_online': m.is_online,
+                }
+        except Exception as exc:
+            logger.error("[compute_daily_machine_summary_report] Error loading Machine models: %s", exc)
 
     # Overlay with machines_catalog (authoritative runtime & telemetry info)
     for m in (machines_catalog or []):
@@ -979,14 +984,17 @@ def compute_daily_machine_summary_report(
         machine_block_map[c] = blk
         block_groups[blk].append(c)
 
-    # Assign dynamic numbering per block: M1(suffix), M2(suffix), ...
+    # Assign dynamic numbering per block: M1(suffix), M2(suffix), ... (or full unit name when use_machine_prefix=False)
     block_machine_display_names = {}
     for blk, c_list in block_groups.items():
         # Sort machines consistently by chassis / code
         sorted_machines = sorted(c_list, key=lambda ch: (fleet.get(ch, {}).get('machine_id', ''), ch))
         for idx, ch in enumerate(sorted_machines, start=1):
-            suffix = ch[-4:] if len(ch) >= 4 else ch
-            block_machine_display_names[ch] = (blk, f"M{idx}({suffix})")
+            if use_machine_prefix:
+                suffix = ch[-4:] if len(ch) >= 4 else ch
+                block_machine_display_names[ch] = (blk, f"M{idx}({suffix})")
+            else:
+                block_machine_display_names[ch] = (blk, ch)
 
     # 4. Build Rows
     rows = []
@@ -2098,9 +2106,44 @@ def get_hdd_shot_report_data(
     computes full production analytics & KPIs (Completed, WIP, Pending),
     and paginates individual shot records.
     """
-    # 1. Get dataset
-    excluded_vendor_ids = _get_excluded_partner_vendor_ids()
     dataset = build_all_hdd_shot_records(force_refresh=force_refresh)
+    return _build_report_response_from_dataset(
+        dataset=dataset,
+        start_date=start_date,
+        end_date=end_date,
+        chassis_number=chassis_number,
+        machine_id=machine_id,
+        vendor_id=vendor_id,
+        circle=circle,
+        district=district,
+        block=block,
+        today_only=today_only,
+        page=page,
+        page_size=page_size,
+        include_db_fleet=True,
+        use_machine_prefix=True,
+        auto_close_breakdowns=True,
+    )
+
+
+def _build_report_response_from_dataset(
+    dataset,
+    start_date=None,
+    end_date=None,
+    chassis_number=None,
+    machine_id=None,
+    vendor_id=None,
+    circle=None,
+    district=None,
+    block=None,
+    today_only=False,
+    page=1,
+    page_size=25,
+    include_db_fleet=True,
+    use_machine_prefix=True,
+    auto_close_breakdowns=True,
+):
+    excluded_vendor_ids = _get_excluded_partner_vendor_ids()
     shots = [
         s for s in dataset.get('shots', [])
         if not _is_excluded_execution_record(s.get('vendor_name'), s.get('vendor_id'), excluded_vendor_ids)
@@ -2435,7 +2478,10 @@ def get_hdd_shot_report_data(
     daily_machine_summary = compute_daily_machine_summary_report(
         all_matching_shots=all_matching_non_date,
         machines_catalog=scoped_machines,
-        selected_report_date=sel_report_date
+        selected_report_date=sel_report_date,
+        include_db_fleet=include_db_fleet,
+        use_machine_prefix=use_machine_prefix,
+        auto_close_breakdowns=auto_close_breakdowns,
     )
 
     overall_summary = dataset.get('overall_summary') or {}
@@ -2510,3 +2556,578 @@ def get_hdd_shot_report_data(
         'selected_report_date': sel_report_date,
         'effective_today': effective_today
     }
+
+
+CACHE_KEY_BLOWING = "hero_reports_blowing_dataset_v1"
+
+
+def _task_needs_blowing_fetch(task):
+    """Return True for active FIBER_BLOWING_TASK leaf tasks that can carry fieldData.blowings."""
+    if not isinstance(task, dict):
+        return False
+    if isinstance(task.get('taskExecution'), dict) and task['taskExecution']:
+        return False
+    ttype = str(task.get('taskType') or task.get('task_type') or '').upper()
+    if ttype and 'BLOW' not in ttype:
+        return False
+    try:
+        if int(task.get('totalSegments') or 0) > 0:
+            return False
+    except (TypeError, ValueError):
+        pass
+    from apps.common.task_scope import UNSTARTED_EXECUTION_STATUSES
+    status_str = str(task.get('status') or task.get('taskStage') or '').strip().upper()
+    if status_str in UNSTARTED_EXECUTION_STATUSES and not (task.get('hasExecution') or task.get('executionId')):
+        return False
+    return True
+
+
+def _extract_blowing_timestamps(blowing_item, task_exec, field_data, task_obj):
+    """Extract (start_dt, end_dt) naive IST datetimes from capturedAt media or execution metadata."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    bd = blowing_item.get('blowingDetails') if isinstance(blowing_item.get('blowingDetails'), dict) else {}
+    shots = blowing_item.get('shots') if isinstance(blowing_item.get('shots'), list) else []
+
+    media_candidates = [
+        bd.get('drumImage'),
+        bd.get('startLengthImage'),
+        bd.get('endLengthImage'),
+        bd.get('enterPitImageWithCable'),
+        bd.get('enterPitVideo'),
+        bd.get('exitPitImageWithCable'),
+        bd.get('exitPitVideo'),
+        bd.get('secondExitPitImageWithCable'),
+        bd.get('secondExitPitVideo'),
+        bd.get('blowingVideo'),
+    ]
+    for s in shots:
+        if isinstance(s, dict):
+            media_candidates.append(s.get('machineImage'))
+    for loop_key in ('enterPitLoop', 'exitPitLoop', 'secondExitPitLoop'):
+        loop_obj = bd.get(loop_key)
+        if isinstance(loop_obj, dict):
+            media_candidates.append(loop_obj.get('startLengthImage'))
+            media_candidates.append(loop_obj.get('endLengthImage'))
+            media_candidates.append(loop_obj.get('loopVideo'))
+    for extra_list_key in ('additionalVideos',):
+        extra_items = bd.get(extra_list_key)
+        if isinstance(extra_items, list):
+            media_candidates.extend(extra_items)
+
+    epoch_dts = []
+    for media in media_candidates:
+        if isinstance(media, dict) and media.get('capturedAt'):
+            dt = parse_shot_datetime(media.get('capturedAt'))
+            if dt:
+                # parse_shot_datetime converts epoch via local datetime.fromtimestamp; normalize to IST
+                try:
+                    ts = float(media.get('capturedAt'))
+                    if ts > 1e11:
+                        ts /= 1000.0
+                    dt = datetime.fromtimestamp(ts, tz=ist).replace(tzinfo=None)
+                except Exception:
+                    pass
+                epoch_dts.append(dt)
+
+    if epoch_dts:
+        return min(epoch_dts), max(epoch_dts)
+
+    fallback_raw = (
+        blowing_item.get('updatedAt')
+        or blowing_item.get('createdAt')
+        or (field_data.get('submittedAt') if isinstance(field_data, dict) else None)
+        or (task_exec.get('updatedAt') if isinstance(task_exec, dict) else None)
+        or (task_obj.get('updatedAt') if isinstance(task_obj, dict) else None)
+        or (task_obj.get('createdAt') if isinstance(task_obj, dict) else None)
+    )
+    fallback_dt = parse_shot_datetime(fallback_raw)
+    return fallback_dt, fallback_dt
+
+
+def build_all_blowing_records(user=None, force_refresh=False):
+    """
+    Gathers, validates, deduplicates, and compiles all NetInfra FIBER_BLOWING_TASK
+    telemetry records (`fieldData.blowings`) into the same dataset schema used by
+    the Execution Report, completely isolated from HDD Shot data.
+    """
+    user_id_key = getattr(user, 'id', 'all')
+    cache_key = f"{CACHE_KEY_BLOWING}_{user_id_key}"
+    stale_cache_key = f"{cache_key}:stale"
+    if not force_refresh:
+        cached = shared_ttl_get(cache_key)
+        if cached is None:
+            cached = ttl_get(cache_key)
+        if cached is not None and isinstance(cached, dict):
+            return cached
+
+    excluded_vendor_ids = _get_excluded_partner_vendor_ids()
+    tasks = []
+    vendors_by_id = {}
+    rate_limited_event = threading.Event()
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        from apps.integrations.ilync_client import IlyncClient
+        from apps.integrations.exceptions import (
+            IlyncNotFoundException,
+            IlyncRateLimitException,
+            IlyncTimeoutException,
+        )
+        client = IlyncClient()
+
+        try:
+            v_res = client.get_vendors(page=0, size=100)
+            v_list = v_res.get('data', []) if isinstance(v_res, dict) else []
+        except (IlyncRateLimitException, IlyncTimeoutException, Exception):
+            rate_limited_event.set()
+            v_list = []
+
+        for v in v_list:
+            vid = str(v.get('id') or '').strip()
+            vname = (v.get('partnerName') or v.get('name') or v.get('vendorName') or '').strip()
+            if vid:
+                vendors_by_id[vid.lower()] = vname
+            if _is_excluded_execution_record(vname, vid, excluded_vendor_ids) and vid:
+                excluded_vendor_ids.add(vid.lower())
+
+        allowed_v_ids = get_user_vendor_ids(user) if user and user.is_authenticated else None
+        has_explicit_vendor_scope = bool(allowed_v_ids)
+        target_ext_vids = []
+        if allowed_v_ids:
+            for v_db_id in allowed_v_ids:
+                v_obj = Vendor.objects.filter(id=v_db_id).first()
+                if not v_obj:
+                    continue
+                if _is_excluded_execution_record(v_obj.name, v_obj.external_vendor_id or v_obj.id, excluded_vendor_ids):
+                    if v_obj.external_vendor_id:
+                        excluded_vendor_ids.add(str(v_obj.external_vendor_id).strip().lower())
+                    continue
+                if v_obj.external_vendor_id:
+                    target_ext_vids.append(v_obj.external_vendor_id)
+
+        if not target_ext_vids and not has_explicit_vendor_scope:
+            for vid, vname in vendors_by_id.items():
+                if not _is_excluded_execution_record(vname, vid, excluded_vendor_ids):
+                    target_ext_vids.append(vid)
+
+        def fetch_vendor_tasks(ext_vid):
+            if rate_limited_event.is_set():
+                return []
+            try:
+                res = client.get_tasks_by_vendor(ext_vid)
+                return res.get('data', []) if isinstance(res, dict) else []
+            except (IlyncRateLimitException, IlyncTimeoutException):
+                rate_limited_event.set()
+                return []
+            except Exception:
+                return []
+
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(target_ext_vids)))) as ex:
+            task_lists = list(ex.map(fetch_vendor_tasks, set(target_ext_vids))) if target_ext_vids else []
+
+        all_unique_tasks = {}
+        for t_items in task_lists:
+            if isinstance(t_items, list):
+                for item in t_items:
+                    if isinstance(item, dict):
+                        ttype = str(item.get('taskType') or item.get('task_type') or '').upper()
+                        if ttype and 'BLOW' not in ttype:
+                            continue
+                        tid = item.get('id')
+                        if tid and tid not in all_unique_tasks:
+                            all_unique_tasks[tid] = item
+
+        if not all_unique_tasks and not (has_explicit_vendor_scope and not target_ext_vids):
+            scoped = get_user_authorized_tasks(
+                user=user,
+                task_type='FIBER_BLOWING_TASK',
+                page=0,
+                size=50,
+                expand_hierarchy=True,
+                include_telemetry=True,
+            )
+            tasks = [
+                t for t in (scoped.get('results', []) if isinstance(scoped, dict) else [])
+                if isinstance(t, dict) and 'BLOW' in str(t.get('taskType') or t.get('task_type') or 'BLOW').upper()
+            ]
+        else:
+            candidate_tasks = [t for t in all_unique_tasks.values() if _task_needs_blowing_fetch(t)]
+            skipped_tasks = [t for t in all_unique_tasks.values() if not _task_needs_blowing_fetch(t)]
+            candidate_tasks.sort(
+                key=lambda item: (str(item.get('updatedAt') or ''), str(item.get('id') or '')),
+                reverse=True,
+            )
+
+            def fetch_exec(t):
+                tid = t.get('id')
+                if not tid:
+                    return t
+                cached_exec, was_resolved = _get_cached_task_exec_payload(
+                    tid, task=t, allow_stale=False, force_refresh_recent=force_refresh
+                )
+                if was_resolved:
+                    if cached_exec:
+                        t['taskExecution'] = cached_exec
+                    return t
+                if rate_limited_event.is_set():
+                    stale_exec, _ = _get_cached_task_exec_payload(tid, task=t, allow_stale=True)
+                    if stale_exec:
+                        t['taskExecution'] = stale_exec
+                    return t
+                try:
+                    e_res = client.get_task_execution(tid, timeout=(3.0, 8.0))
+                    if isinstance(e_res, dict) and e_res.get('success'):
+                        edata = e_res.get('data') or {}
+                        _store_task_exec_cache(tid, t, edata)
+                        if isinstance(edata, dict) and edata:
+                            t['taskExecution'] = edata
+                    else:
+                        _store_task_exec_cache(tid, t, None)
+                except IlyncNotFoundException:
+                    shared_ttl_set(f"task_exec:{tid}", {'_not_found': True}, ttl_seconds=1800)
+                except (IlyncRateLimitException, IlyncTimeoutException, Exception) as exc:
+                    if isinstance(exc, IlyncRateLimitException):
+                        rate_limited_event.set()
+                    stale_exec, _ = _get_cached_task_exec_payload(tid, task=t, allow_stale=True)
+                    if stale_exec:
+                        t['taskExecution'] = stale_exec
+                return t
+
+            if candidate_tasks:
+                with ThreadPoolExecutor(max_workers=min(10, max(1, len(candidate_tasks)))) as ex:
+                    fetched_candidates = list(ex.map(fetch_exec, candidate_tasks))
+                tasks = fetched_candidates + skipped_tasks
+            else:
+                tasks = skipped_tasks
+    except Exception as exc:
+        logger.error("[build_all_blowing_records] Error fetching blowing tasks: %s", exc)
+        rate_limited_event.set()
+        tasks = []
+
+    raw_records = []
+    unique_units = {}
+    unique_vendors = {}
+
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        task_id = str(t.get('id') or '')
+        ex = t.get('taskExecution') if isinstance(t.get('taskExecution'), dict) else {}
+        fd = ex.get('fieldData') if isinstance(ex.get('fieldData'), dict) else {}
+        blowings = fd.get('blowings') or fd.get('blowing') or []
+        if not isinstance(blowings, list) or not blowings:
+            continue
+
+        loc = t.get('locationSnapshot') if isinstance(t.get('locationSnapshot'), dict) else (t.get('location') if isinstance(t.get('location'), dict) else {})
+        circle = str(t.get('circle') or loc.get('circle') or loc.get('state') or t.get('state') or '').strip().upper()
+        district = str(t.get('district') or loc.get('district') or loc.get('districtName') or '').strip().upper()
+        block = str(t.get('block') or loc.get('blockName') or loc.get('block') or '').strip().upper()
+
+        v_snap = t.get('vendorSnapshot') if isinstance(t.get('vendorSnapshot'), dict) else {}
+        vendor_id = t.get('vendorId') or v_snap.get('id') or v_snap.get('vendorId') or None
+        raw_vname = (
+            t.get('vendorName')
+            or v_snap.get('partnerName')
+            or v_snap.get('name')
+            or (vendors_by_id.get(str(vendor_id).strip().lower()) if vendor_id else '')
+            or ''
+        ).strip()
+        if not raw_vname or raw_vname.upper() in ('HERO INFRASTRUCTURE', 'HERO INFRATSTARTURE', 'NONE', 'NULL', '—', 'N/A'):
+            vendor_name = 'Hero'
+        else:
+            vendor_name = raw_vname
+
+        if _is_excluded_execution_record(vendor_name, vendor_id, excluded_vendor_ids):
+            continue
+
+        assignee = t.get('assigneeSnapshot') if isinstance(t.get('assigneeSnapshot'), dict) else {}
+        assignee_name = str(assignee.get('name') or t.get('assigneeName') or '').strip()
+        task_code = str(t.get('taskCode') or (f"BLW-{task_id[-6:]}" if task_id else 'BLW')).strip()
+        route_snap = t.get('routeSnapshot') if isinstance(t.get('routeSnapshot'), dict) else {}
+        route_name = str(route_snap.get('routeName') or route_snap.get('name') or t.get('displayName') or task_code).strip()
+
+        canonical_unit = assignee_name or task_code
+        if canonical_unit not in unique_units:
+            unique_units[canonical_unit] = {
+                'chassis_number': canonical_unit,
+                'machine_id': task_code,
+                'machine_pk': None,
+                'machine_name': route_name,
+                'vendor_id': vendor_id,
+                'vendor_name': vendor_name,
+                'circle': circle,
+                'district': district,
+                'block': block,
+            }
+
+        if vendor_id and vendor_id not in unique_vendors:
+            unique_vendors[vendor_id] = {'id': vendor_id, 'name': vendor_name}
+        elif vendor_name and vendor_name not in unique_vendors:
+            unique_vendors[vendor_name] = {'id': vendor_name, 'name': vendor_name}
+
+        for idx, b in enumerate(blowings):
+            if not isinstance(b, dict):
+                continue
+            bd = b.get('blowingDetails') if isinstance(b.get('blowingDetails'), dict) else {}
+            blowing_serial = str(b.get('blowingNumber') or f"BLO-{idx+1:03d}").strip()
+            blowing_id = str(b.get('blowingName') or b.get('blowingLabel') or blowing_serial).strip()
+            stage = str(b.get('taskStage') or '').strip().upper()
+
+            raw_blown = bd.get('blownCableLength')
+            raw_user = b.get('userShotLength')
+            raw_used = bd.get('cableLengthUsed')
+            raw_planned = b.get('totalShotLength')
+
+            actual_m = raw_blown if raw_blown is not None else (raw_user if raw_user is not None else raw_used)
+            try:
+                actual_meters = round(float(actual_m), 3) if actual_m is not None else 0.0
+            except (TypeError, ValueError):
+                actual_meters = 0.0
+
+            try:
+                planned_meters = round(float(raw_planned), 3) if raw_planned is not None else 0.0
+            except (TypeError, ValueError):
+                planned_meters = 0.0
+
+            start_dt, end_dt = _extract_blowing_timestamps(b, ex, fd, t)
+            rec_date = (
+                start_dt.strftime('%Y-%m-%d') if start_dt
+                else (parse_date_to_ymd(t.get('updatedAt') or t.get('createdAt')) or date.today().strftime('%Y-%m-%d'))
+            )
+
+            drum_number = str(bd.get('drumNumber') or '').strip()
+            cable_type = str(b.get('cableType') or bd.get('cableType') or '').strip()
+            duct_number = str(b.get('ductNumber') or '').strip()
+            direction = str(b.get('direction') or '').strip()
+
+            if stage == 'LOCKED' and actual_meters > 0:
+                start_iso = start_dt.strftime('%Y-%m-%dT%H:%M:%S') if start_dt else f"{rec_date}T00:00:00"
+                end_iso = end_dt.strftime('%Y-%m-%dT%H:%M:%S') if end_dt else start_iso
+                raw_records.append({
+                    'date': rec_date,
+                    'circle': circle,
+                    'district': district,
+                    'block': block,
+                    'machine_id': task_code,
+                    'machine_pk': None,
+                    'machine_name': route_name,
+                    'chassis_number': canonical_unit,
+                    'shot_id': blowing_id,
+                    'shot_serial': blowing_serial,
+                    'shot_uid': f"{task_id}_{blowing_serial}",
+                    'start_time': format_time_display(start_iso) if start_dt else '—',
+                    'start_time_raw': start_iso,
+                    'end_time': format_time_display(end_iso) if end_dt else '—',
+                    'end_time_raw': end_iso,
+                    'shot_meters': actual_meters,
+                    'drum_number': drum_number,
+                    'cable_type': cable_type,
+                    'duct_number': duct_number,
+                    'direction': direction,
+                    'is_wip': False,
+                    'is_pending': False,
+                    'status': 'COMPLETED',
+                    'vendor_id': vendor_id,
+                    'vendor_name': vendor_name,
+                    '_task_id': task_id,
+                })
+            elif actual_meters > 0 or (start_dt and planned_meters > 0):
+                start_iso = start_dt.strftime('%Y-%m-%dT%H:%M:%S') if start_dt else f"{rec_date}T00:00:00"
+                raw_records.append({
+                    'date': rec_date,
+                    'circle': circle,
+                    'district': district,
+                    'block': block,
+                    'machine_id': task_code,
+                    'machine_pk': None,
+                    'machine_name': route_name,
+                    'chassis_number': canonical_unit,
+                    'shot_id': blowing_id,
+                    'shot_serial': blowing_serial,
+                    'shot_uid': f"{task_id}_{blowing_serial}",
+                    'start_time': format_time_display(start_iso) if start_dt else '—',
+                    'start_time_raw': start_iso,
+                    'end_time': 'WIP',
+                    'end_time_raw': '',
+                    'shot_meters': actual_meters,
+                    'drum_number': drum_number,
+                    'cable_type': cable_type,
+                    'duct_number': duct_number,
+                    'direction': direction,
+                    'is_wip': True,
+                    'is_pending': False,
+                    'status': 'WIP',
+                    'vendor_id': vendor_id,
+                    'vendor_name': vendor_name,
+                    '_task_id': task_id,
+                })
+            elif planned_meters > 0 or blowing_serial:
+                raw_records.append({
+                    'date': rec_date,
+                    'circle': circle,
+                    'district': district,
+                    'block': block,
+                    'machine_id': task_code,
+                    'machine_pk': None,
+                    'machine_name': route_name,
+                    'chassis_number': canonical_unit,
+                    'shot_id': blowing_id,
+                    'shot_serial': blowing_serial,
+                    'shot_uid': f"{task_id}_{blowing_serial}",
+                    'start_time': '—',
+                    'start_time_raw': '',
+                    'end_time': 'PENDING',
+                    'end_time_raw': '',
+                    'shot_meters': planned_meters,
+                    'drum_number': drum_number,
+                    'cable_type': cable_type,
+                    'duct_number': duct_number,
+                    'direction': direction,
+                    'is_wip': False,
+                    'is_pending': True,
+                    'status': 'PENDING',
+                    'vendor_id': vendor_id,
+                    'vendor_name': vendor_name,
+                    '_task_id': task_id,
+                })
+
+    status_priority = {'COMPLETED': 3, 'WIP': 2, 'PENDING': 1}
+    deduped_map = {}
+    for s in raw_records:
+        k = (s['chassis_number'], s['_task_id'], s['shot_serial'])
+        if k not in deduped_map:
+            deduped_map[k] = s
+        else:
+            existing = deduped_map[k]
+            ex_p = status_priority.get(existing['status'], 0)
+            new_p = status_priority.get(s['status'], 0)
+            if new_p > ex_p or (new_p == ex_p and (s['date'] > existing['date'] or (s['date'] == existing['date'] and s['shot_meters'] > existing['shot_meters']))):
+                deduped_map[k] = s
+
+    existing_stale = shared_ttl_get(stale_cache_key) or ttl_get(stale_cache_key)
+    if rate_limited_event.is_set() and not deduped_map and isinstance(existing_stale, dict) and existing_stale.get('shots'):
+        return existing_stale
+
+    deduped = list(deduped_map.values())
+    daily_stats = defaultdict(lambda: {'count': 0, 'meters': 0.0, 'info': {}})
+    for s in deduped:
+        k = (s['chassis_number'], s.get('vendor_name', 'Hero'), s['date'])
+        daily_stats[k]['count'] += 1
+        if s['status'] in ('COMPLETED', 'WIP'):
+            daily_stats[k]['meters'] += s['shot_meters']
+        daily_stats[k]['info'] = {
+            'circle': s.get('circle', ''),
+            'district': s.get('district', ''),
+            'block': s.get('block', ''),
+            'machine_id': s['machine_id'],
+            'machine_pk': None,
+            'machine_name': s['machine_name'],
+            'chassis_number': s['chassis_number'],
+            'vendor_id': s['vendor_id'],
+            'vendor_name': s['vendor_name'],
+        }
+
+    unit_records = defaultdict(list)
+    for s in deduped:
+        unit_records[s['chassis_number']].append(s)
+
+    final_records = []
+    for unit_key, u_list in unit_records.items():
+        u_list.sort(key=lambda x: (x['date'], str(x['start_time_raw']), x['shot_serial']))
+        for seq_idx, s in enumerate(u_list, start=1):
+            k = (s['chassis_number'], s.get('vendor_name', 'Hero'), s['date'])
+            s['shot_number'] = seq_idx
+            s['daily_total_meters'] = round(daily_stats[k]['meters'], 2)
+            s['daily_shot_count'] = daily_stats[k]['count']
+            final_records.append(s)
+
+    final_records.sort(key=lambda x: (x['date'], x['chassis_number'], x['shot_number']), reverse=True)
+
+    daily_summary_list = []
+    for (unit_key, p_name, d_date), data in sorted(daily_stats.items(), key=lambda item: (item[0][2], item[0][0], item[0][1]), reverse=True):
+        m_info = data['info']
+        daily_summary_list.append({
+            'date': d_date,
+            'circle': m_info.get('circle', ''),
+            'district': m_info.get('district', ''),
+            'block': m_info.get('block', ''),
+            'machine_id': m_info.get('machine_id'),
+            'machine_pk': None,
+            'machine_name': m_info.get('machine_name'),
+            'chassis_number': unit_key,
+            'vendor_id': m_info.get('vendor_id'),
+            'vendor_name': m_info.get('vendor_name'),
+            'daily_shot_count': data['count'],
+            'daily_total_meters': round(data['meters'], 2)
+        })
+
+    total_meters = round(sum(s['shot_meters'] for s in final_records if s['status'] in ('COMPLETED', 'WIP')), 2)
+    min_date = min((s['date'] for s in final_records), default=None)
+    max_date = max((s['date'] for s in final_records), default=None)
+
+    dataset = {
+        'shots': final_records,
+        'daily_summary': daily_summary_list,
+        'filter_options': {
+            'machines': sorted(list(unique_units.values()), key=lambda x: x['chassis_number']),
+            'vendors': sorted(list(unique_vendors.values()), key=lambda x: str(x['name'])),
+            'circles': sorted(list({s['circle'] for s in final_records if s['circle']})),
+            'districts': sorted(list({s['district'] for s in final_records if s['district']})),
+            'blocks': sorted(list({s['block'] for s in final_records if s['block']})),
+        },
+        'overall_summary': {
+            'total_shots': len(final_records),
+            'total_meters': total_meters,
+            'total_machines': len(unique_units),
+            'date_range': {'start': min_date, 'end': max_date},
+            'is_partial_sync': False,
+            'sync_total_tasks': len(tasks),
+            'sync_resolved_tasks': len(tasks),
+            'sync_pending_tasks': 0,
+        },
+    }
+
+    if final_records:
+        ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
+        shared_ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
+        ttl_set(stale_cache_key, dataset, ttl_seconds=604800)
+        shared_ttl_set(stale_cache_key, dataset, ttl_seconds=604800)
+    elif not rate_limited_event.is_set():
+        ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
+        shared_ttl_set(cache_key, dataset, ttl_seconds=CACHE_TTL_SHOTS)
+    return dataset
+
+
+def get_blowing_report_data(
+    start_date=None,
+    end_date=None,
+    chassis_number=None,
+    machine_id=None,
+    vendor_id=None,
+    circle=None,
+    district=None,
+    block=None,
+    today_only=False,
+    page=1,
+    page_size=25,
+    force_refresh=False,
+):
+    """Build filtered, paginated, and aggregated Blowing Report payload from NetInfra FIBER_BLOWING_TASK data."""
+    dataset = build_all_blowing_records(force_refresh=force_refresh)
+    return _build_report_response_from_dataset(
+        dataset=dataset,
+        start_date=start_date,
+        end_date=end_date,
+        chassis_number=chassis_number,
+        machine_id=machine_id,
+        vendor_id=vendor_id,
+        circle=circle,
+        district=district,
+        block=block,
+        today_only=today_only,
+        page=page,
+        page_size=page_size,
+        include_db_fleet=False,
+        use_machine_prefix=False,
+        auto_close_breakdowns=False,
+    )

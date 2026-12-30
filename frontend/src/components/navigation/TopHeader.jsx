@@ -24,6 +24,7 @@ const ROUTE_TITLES = {
   '/fuel': 'Fuel Logs',
   '/refuel': 'Refuel',
   '/reports/execution': 'Execution Report',
+  '/reports/blowing': 'Blowing Report',
   '/reports/email-scheduler': 'Email Scheduler',
   '/reports/email-history': 'Email Delivery History',
   '/reports': 'Reports',

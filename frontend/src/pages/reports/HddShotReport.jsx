@@ -28,7 +28,8 @@ const isExcludedExecutionPartner = (name) => {
   return EXCLUDED_EXECUTION_PARTNERS.has(String(name).trim().toUpperCase());
 };
 
-export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
+export const HddShotReport = ({ selectedVendorId, isStandalone = false, reportMode = 'execution' }) => {
+  const isBlowing = reportMode === 'blowing';
   // Filter states
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -92,7 +93,9 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
       if (activeTab === 'today' && !startDate && !endDate) params.today_only = 'true';
       if (refresh) params.refresh = 'true';
 
-      const res = await reportService.getHddShotReport(params);
+      const res = isBlowing
+        ? await reportService.getBlowingReport(params)
+        : await reportService.getHddShotReport(params);
       const data = res?.data || res;
       if (data) {
         const cleanFilterOpts = data.filter_options || { machines: [], vendors: [], circles: [], districts: [], blocks: [] };
@@ -135,7 +138,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, startDate, endDate, chassisNumber, machineId, vendorId, circle, district, block, activeTab]);
+  }, [page, pageSize, startDate, endDate, chassisNumber, machineId, vendorId, circle, district, block, activeTab, isBlowing]);
 
   // Load when filters or pagination change
   useEffect(() => {
@@ -215,7 +218,9 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
         params.today_only = 'true';
       }
 
-      const res = await reportService.exportHddShotReportExcel(params);
+      const res = isBlowing
+        ? await reportService.exportBlowingReportExcel(params)
+        : await reportService.exportHddShotReportExcel(params);
       const blob = res instanceof Blob ? res : new Blob([res], {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
       });
@@ -224,9 +229,12 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
       const link = document.createElement('a');
       link.href = url;
       const dateTag = reportData.selected_report_date || new Date().toISOString().slice(0, 10);
-      const typeTag = (todayOnly || (activeTab === 'today' && !startDate && !endDate)) ? '_Today_Report' : '_Execution_Summary';
+      const typeTag = (todayOnly || (activeTab === 'today' && !startDate && !endDate))
+        ? '_Today_Report'
+        : (isBlowing ? '_Blowing_Summary' : '_Execution_Summary');
       const chassisTag = chassisNumber.trim() ? `_${chassisNumber.trim()}` : '';
-      link.setAttribute('download', `Hero_HDD_Execution_Report${typeTag}${chassisTag}_${dateTag}.xlsx`);
+      const filePrefix = isBlowing ? 'Hero_Blowing_Report' : 'Hero_HDD_Execution_Report';
+      link.setAttribute('download', `${filePrefix}${typeTag}${chassisTag}_${dateTag}.xlsx`);
       document.body.appendChild(link);
       link.click();
       if (link.parentNode) {
@@ -346,17 +354,21 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
             <h2 className="panel-title" style={{ fontSize: '1.15rem', fontWeight: 700, margin: 0 }}>
-              {isStandalone ? 'HDD Shot Records' : 'HDD Shot Report'}
+              {isBlowing
+                ? (isStandalone ? 'Blowing Records' : 'Blowing Report')
+                : (isStandalone ? 'HDD Shot Records' : 'HDD Shot Report')}
             </h2>
             <span style={{ fontSize: '0.75rem', fontWeight: 600, padding: '3px 8px', borderRadius: '12px', background: 'rgba(37, 99, 235, 0.1)', color: '#2563eb' }}>
-              Machine & Shot-Wise
+              {isBlowing ? 'Unit & Blowing-Wise' : 'Machine & Shot-Wise'}
             </span>
             <span style={{ fontSize: '0.75rem', fontWeight: 600, padding: '3px 8px', borderRadius: '12px', background: 'rgba(180, 83, 9, 0.1)', color: '#b45309' }}>
-              3 Excel Sheets (Today + All Shots + Summary)
+              {isBlowing ? 'Excel Sheets (Today + All Blowing + Summary)' : '3 Excel Sheets (Today + All Shots + Summary)'}
             </span>
           </div>
           <p className="page-subtitle" style={{ margin: '0.25rem 0 0', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-            Machine-wise and shot-wise HDD output in metres mapped to chassis, circle, district, and block.
+            {isBlowing
+              ? 'Unit-wise and blowing-wise optical fiber blowing output in metres mapped to route, drum, circle, district, and block.'
+              : 'Machine-wise and shot-wise HDD output in metres mapped to chassis, circle, district, and block.'}
           </p>
         </div>
 
@@ -411,7 +423,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
             {summary.today_meters ? summary.today_meters.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 }) : (summary.total_meters?.toLocaleString() ?? 0)} <span style={{ fontSize: '0.85rem', fontWeight: 500 }}>m</span>
           </div>
           <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-            {summary.today_shots_count ?? summary.total_shots} shots today{summary.today_wip_count ? ` (${summary.today_wip_count} WIP)` : ''}
+            {summary.today_shots_count ?? summary.total_shots} {isBlowing ? 'blowings' : 'shots'} today{summary.today_wip_count ? ` (${summary.today_wip_count} WIP)` : ''}
           </div>
         </div>
 
@@ -421,27 +433,27 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
             {summary.total_meters?.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 }) ?? '0'} <span style={{ fontSize: '0.85rem', fontWeight: 500 }}>m</span>
           </div>
           <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-            {summary.total_shots?.toLocaleString() ?? 0} shots in period
+            {summary.total_shots?.toLocaleString() ?? 0} {isBlowing ? 'blowings' : 'shots'} in period
           </div>
         </div>
 
         <div style={{ background: 'var(--bg-subtle)', padding: '0.75rem 1rem', borderRadius: '8px', border: '1px solid var(--border)' }}>
-          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase' }}>Active Machines</div>
+          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase' }}>{isBlowing ? 'Active Blowing Units' : 'Active Machines'}</div>
           <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#2563eb', marginTop: '0.2rem' }}>
             {summary.total_machines ?? 0}
           </div>
           <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-            drilling units with records
+            {isBlowing ? 'blowing units with records' : 'drilling units with records'}
           </div>
         </div>
 
         <div style={{ background: 'var(--bg-subtle)', padding: '0.75rem 1rem', borderRadius: '8px', border: '1px solid var(--border)' }}>
-          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase' }}>Avg Shot Length</div>
+          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase' }}>{isBlowing ? 'Avg Blown Length' : 'Avg Shot Length'}</div>
           <div style={{ fontSize: '1.35rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '0.2rem' }}>
-            {summary.total_shots > 0 ? (summary.total_meters / summary.total_shots).toFixed(1) : 0} <span style={{ fontSize: '0.85rem', fontWeight: 500 }}>m/shot</span>
+            {summary.total_shots > 0 ? (summary.total_meters / summary.total_shots).toFixed(1) : 0} <span style={{ fontSize: '0.85rem', fontWeight: 500 }}>{isBlowing ? 'm/blowing' : 'm/shot'}</span>
           </div>
           <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-            average bore per shot
+            {isBlowing ? 'average length per blowing' : 'average bore per shot'}
           </div>
         </div>
       </div>
@@ -647,26 +659,26 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
           </select>
         </div>
 
-        {/* Machine Chassis Number */}
+        {/* Machine Chassis Number / Blowing Unit */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', minWidth: '150px', flex: '1 1 150px' }}>
-          <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-muted)' }}>Chassis Number</label>
+          <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-muted)' }}>{isBlowing ? 'Blowing Unit / Supervisor' : 'Chassis Number'}</label>
           <input
             type="text"
             className="form-input"
-            placeholder="e.g. 600202608398"
+            placeholder={isBlowing ? 'e.g. Vinod Kumar' : 'e.g. 600202608398'}
             value={chassisNumber}
             onChange={(e) => { setChassisNumber(e.target.value); setPage(1); }}
             style={{ fontSize: '0.82rem', padding: '6px 10px', height: '36px' }}
           />
         </div>
 
-        {/* Machine ID */}
+        {/* Machine ID / Task Code */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', minWidth: '130px', flex: '1 1 130px' }}>
-          <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-muted)' }}>Machine ID / Code</label>
+          <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-muted)' }}>{isBlowing ? 'Task Code' : 'Machine ID / Code'}</label>
           <input
             type="text"
             className="form-input"
-            placeholder="e.g. MAC-8398"
+            placeholder={isBlowing ? 'e.g. TASK-2026-68709' : 'e.g. MAC-8398'}
             value={machineId}
             onChange={(e) => { setMachineId(e.target.value); setPage(1); }}
             style={{ fontSize: '0.82rem', padding: '6px 10px', height: '36px' }}
@@ -730,7 +742,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
             }}
           >
             <Table size={14} />
-            Execution Summary (PTD / MTD)
+            {isBlowing ? 'Blowing Summary (PTD / MTD)' : 'Execution Summary (PTD / MTD)'}
             {uniqueExecMachinesCount > 0 && (
               <span style={{ fontSize: '0.72rem', background: 'rgba(15, 44, 89, 0.1)', color: '#0F2C59', padding: '1px 6px', borderRadius: '10px', fontWeight: 700 }}>
                 {uniqueExecMachinesCount}
@@ -761,7 +773,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
             }}
           >
             <Clock size={14} />
-            Today's Shots ({summary.today_shots_count ?? 0})
+            {isBlowing ? "Today's Blowing" : "Today's Shots"} ({summary.today_shots_count ?? 0})
           </button>
 
           <button
@@ -778,7 +790,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
               color: activeTab === 'daily_summary' ? '#059669' : 'var(--text-muted)'
             }}
           >
-            Machine Daily Summary ({dailyMachineSummary ? dmsTotalMachines : daily_summary.length})
+            {isBlowing ? 'Unit Daily Summary' : 'Machine Daily Summary'} ({dailyMachineSummary ? dmsTotalMachines : daily_summary.length})
           </button>
 
           <button
@@ -796,8 +808,8 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
             }}
           >
             {startDate || endDate
-              ? `Filtered Shots (${pagination.total_records.toLocaleString()})`
-              : `All Historical Shots (${activeTab === 'all' ? pagination.total_records.toLocaleString() : (summary.total_historical_shots ?? summary.total_shots ?? 0).toLocaleString()})`
+              ? `Filtered ${isBlowing ? 'Blowing' : 'Shots'} (${pagination.total_records.toLocaleString()})`
+              : `All Historical ${isBlowing ? 'Blowing' : 'Shots'} (${activeTab === 'all' ? pagination.total_records.toLocaleString() : (summary.total_historical_shots ?? summary.total_shots ?? 0).toLocaleString()})`
             }
           </button>
         </div>
@@ -862,7 +874,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
               <Search size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
               <input
                 type="text"
-                placeholder="Search by block, machine, or partner..."
+                placeholder={isBlowing ? 'Search by block, unit, or partner...' : 'Search by block, machine, or partner...'}
                 value={executionSearch}
                 onChange={(e) => setExecutionSearch(e.target.value)}
                 style={{
@@ -877,7 +889,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
               />
             </div>
             <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-              Showing {filteredUniqueMachinesCount} machine{filteredUniqueMachinesCount === 1 ? '' : 's'} &bull; Values in linear metres
+              Showing {filteredUniqueMachinesCount} {isBlowing ? 'unit' : 'machine'}{filteredUniqueMachinesCount === 1 ? '' : 's'} &bull; Values in linear metres
             </div>
           </div>
 
@@ -891,7 +903,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                     Block
                   </th>
                   <th rowSpan={2} style={{ background: '#0F2C59', color: '#FFFFFF', verticalAlign: 'middle', textAlign: 'center', border: '1px solid #94A3B8', padding: '10px 12px', minWidth: '135px', fontWeight: 700 }}>
-                    Machine
+                    {isBlowing ? 'Blowing Unit' : 'Machine'}
                   </th>
                   <th rowSpan={2} style={{ background: '#0F2C59', color: '#FFFFFF', verticalAlign: 'middle', textAlign: 'center', border: '1px solid #94A3B8', padding: '10px 12px', minWidth: '140px', fontWeight: 700 }}>
                     Partner
@@ -1137,8 +1149,8 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                       Total
                     </td>
                     <td style={{ border: '1px solid #94A3B8', padding: '8px 10px', textAlign: 'center', color: '#0F172A' }}>
-                      <div style={{ fontWeight: 700 }}>{filteredUniqueMachinesCount} Machines</div>
-                      <div style={{ fontSize: '0.7rem', color: '#64748B', fontWeight: 500 }}>Machine-Specific Starts</div>
+                      <div style={{ fontWeight: 700 }}>{filteredUniqueMachinesCount} {isBlowing ? 'Units' : 'Machines'}</div>
+                      <div style={{ fontSize: '0.7rem', color: '#64748B', fontWeight: 500 }}>{isBlowing ? 'Unit-Specific Starts' : 'Machine-Specific Starts'}</div>
                     </td>
                     <td style={{ border: '1px solid #94A3B8', padding: '8px 10px' }}></td>
 
@@ -1449,7 +1461,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                       whiteSpace: 'nowrap'
                     }}
                   >
-                    Machine
+                    {isBlowing ? 'Unit' : 'Machine'}
                   </th>
 
                   {/* Machine Status Working /Idle */}
@@ -1464,7 +1476,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                       whiteSpace: 'nowrap'
                     }}
                   >
-                    Machine Status Working /Idle
+                    {isBlowing ? 'Unit Status Working /Idle' : 'Machine Status Working /Idle'}
                   </th>
 
                   {/* FTD T&D (m) */}
@@ -1479,7 +1491,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                       whiteSpace: 'nowrap'
                     }}
                   >
-                    FTD T&D (m)
+                    {isBlowing ? 'FTD Blown (m)' : 'FTD T&D (m)'}
                   </th>
 
                   {/* No. of shots */}
@@ -1494,7 +1506,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                       whiteSpace: 'nowrap'
                     }}
                   >
-                    No. of shots
+                    {isBlowing ? 'No. of blowings' : 'No. of shots'}
                   </th>
 
                   {/* Dynamic Shot 1 to Shot N */}
@@ -1512,7 +1524,7 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                         minWidth: '65px'
                       }}
                     >
-                      Shot {sIdx + 1}
+                      {isBlowing ? `Blowing ${sIdx + 1}` : `Shot ${sIdx + 1}`}
                     </th>
                   ))}
 
@@ -1791,16 +1803,16 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                   <th>Circle</th>
                   <th>District</th>
                   <th>Block</th>
-                  <th>Machine ID</th>
-                  <th>Machine Name / Model</th>
-                  <th>Chassis Number</th>
-                  <th>Shot ID</th>
-                  <th style={{ textAlign: 'center' }}>Shot Number</th>
+                  <th>{isBlowing ? 'Task Code' : 'Machine ID'}</th>
+                  <th>{isBlowing ? 'Route / Segment' : 'Machine Name / Model'}</th>
+                  <th>{isBlowing ? 'Blowing Unit' : 'Chassis Number'}</th>
+                  <th>{isBlowing ? 'Blowing ID' : 'Shot ID'}</th>
+                  <th style={{ textAlign: 'center' }}>{isBlowing ? 'Blowing #' : 'Shot Number'}</th>
                   <th style={{ textAlign: 'center' }}>Start Time</th>
                   <th style={{ textAlign: 'center' }}>End Time</th>
-                  <th style={{ textAlign: 'right' }}>Shot Meters</th>
+                  <th style={{ textAlign: 'right' }}>{isBlowing ? 'Blown Meters' : 'Shot Meters'}</th>
                   <th style={{ textAlign: 'right' }}>Daily Total Meters</th>
-                  <th style={{ textAlign: 'center' }}>Daily Shot Count</th>
+                  <th style={{ textAlign: 'center' }}>{isBlowing ? 'Daily Blowing Count' : 'Daily Shot Count'}</th>
                   <th>Partner</th>
                 </tr>
               </thead>
@@ -1809,12 +1821,16 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                   <tr>
                     <td colSpan={15} style={{ textAlign: 'center', padding: '2.5rem 1rem', color: 'var(--text-muted)' }}>
                       <div style={{ fontSize: '0.95rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-                        {activeTab === 'today' ? "No HDD shot records found for today" : "No HDD shot records found"}
+                        {activeTab === 'today'
+                          ? (isBlowing ? 'No blowing records found for today' : 'No HDD shot records found for today')
+                          : (isBlowing ? 'No blowing records found' : 'No HDD shot records found')}
                       </div>
                       <p style={{ margin: '0.25rem 0 0.75rem', fontSize: '0.82rem' }}>
                         {activeTab === 'today'
-                          ? "No shots were logged today or they match different filter criteria. View All Historical Shots or select a date range above to view records."
-                          : "No records match the current filters. Try adjusting the date range or machine filters."}
+                          ? (isBlowing
+                              ? 'No blowings were logged today or they match different filter criteria. View All Historical Blowing or select a date range above.'
+                              : 'No shots were logged today or they match different filter criteria. View All Historical Shots or select a date range above to view records.')
+                          : 'No records match the current filters. Try adjusting the date range or unit filters.'}
                       </p>
                       <button type="button" className="btn-secondary" onClick={handleResetFilters} style={{ fontSize: '0.8rem', margin: '0 auto' }}>
                         Clear Filters
@@ -1868,6 +1884,11 @@ export const HddShotReport = ({ selectedVendorId, isStandalone = false }) => {
                         <span style={{ background: 'var(--bg-subtle)', padding: '2px 6px', borderRadius: '4px', border: '1px solid var(--border)' }}>
                           {shot.shot_id}
                         </span>
+                        {isBlowing && (shot.drum_number || shot.cable_type) && (
+                          <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                            {[shot.drum_number && `Drum: ${shot.drum_number}`, shot.cable_type].filter(Boolean).join(' • ')}
+                          </div>
+                        )}
                       </td>
 
                       {/* Shot Number */}

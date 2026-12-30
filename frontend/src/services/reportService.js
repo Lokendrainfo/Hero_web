@@ -8,5 +8,10 @@ export const reportService = {
   exportHddShotReportExcel: (params) => api.get('/reports/hdd-shots/', {
     params: { ...params, export: 'excel' },
     responseType: 'blob'
+  }),
+  getBlowingReport: (params) => api.get('/reports/blowing/', { params }),
+  exportBlowingReportExcel: (params) => api.get('/reports/blowing/', {
+    params: { ...params, export: 'excel' },
+    responseType: 'blob'
   })
 };

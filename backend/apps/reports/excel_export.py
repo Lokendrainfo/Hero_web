@@ -5,7 +5,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 
-def generate_hdd_shot_excel_report(shots, daily_summary, filters_applied=None, today_records=None, effective_today=None, execution_summary=None):
+def generate_hdd_shot_excel_report(shots, daily_summary, filters_applied=None, today_records=None, effective_today=None, execution_summary=None, report_mode='execution'):
     """
     Generates a professional styled Excel workbook (.xlsx) containing:
     1. Sheet 'Today's Shots': Exclusively today's shot report records with Circle, District, Block, sequence numbers, numeric meters.
@@ -83,7 +83,8 @@ def generate_hdd_shot_excel_report(shots, daily_summary, filters_applied=None, t
     ws_shots.views.sheetView[0].showGridLines = True
 
     # Title & Metadata
-    ws_shots.append(["HERO PORTAL - HDD SHOT REPORT"])
+    is_blowing = (report_mode == 'blowing')
+    ws_shots.append(["HERO PORTAL - BLOWING REPORT" if is_blowing else "HERO PORTAL - HDD SHOT REPORT"])
     ws_shots.cell(row=1, column=1).font = title_font
     ws_shots.row_dimensions[1].height = 25
 
@@ -594,7 +595,7 @@ def generate_hdd_shot_excel_report(shots, daily_summary, filters_applied=None, t
     ws_today.views.sheetView[0].showGridLines = True
 
     # Title & Metadata
-    ws_today.append(["HERO PORTAL - TODAY'S HDD SHOT REPORT"])
+    ws_today.append(["HERO PORTAL - TODAY'S BLOWING REPORT" if is_blowing else "HERO PORTAL - TODAY'S HDD SHOT REPORT"])
     ws_today.cell(row=1, column=1).font = today_title_font
     ws_today.row_dimensions[1].height = 25
 
@@ -753,14 +754,15 @@ def generate_hdd_shot_excel_report(shots, daily_summary, filters_applied=None, t
         execution_summary=execution_summary,
         filters_applied=filters_applied,
         shots=shots,
-        effective_today=resolved_today_date
+        effective_today=resolved_today_date,
+        report_mode=report_mode,
     )
 
-    # Order sheets: 1. Execution Summary, 2. Machine Daily Summary, 3. Today's Shots, 4. Daily Summary, 5. All Historical Shots
-    ws_today.title = "Today's Shots"
-    ws_shots.title = "All Historical Shots"
+    # Order sheets: 1. Summary, 2. Machine/Unit Daily Summary, 3. Today's Shots/Blowing, 4. Daily Summary, 5. All Historical Shots/Blowing
+    ws_today.title = "Today's Blowing" if is_blowing else "Today's Shots"
+    ws_shots.title = "All Historical Blowing" if is_blowing else "All Historical Shots"
     ws_sum.title = "Daily Summary"
-    ws_mach_daily.title = "Machine Daily Summary"
+    ws_mach_daily.title = "Unit Daily Summary" if is_blowing else "Machine Daily Summary"
     wb._sheets = [ws_summary, ws_mach_daily, ws_today, ws_sum, ws_shots]
     wb.active = ws_summary
 
@@ -770,7 +772,7 @@ def generate_hdd_shot_excel_report(shots, daily_summary, filters_applied=None, t
     return buf.getvalue()
 
 
-def build_execution_summary_sheet(wb, execution_summary=None, filters_applied=None, shots=None, effective_today=None):
+def build_execution_summary_sheet(wb, execution_summary=None, filters_applied=None, shots=None, effective_today=None, report_mode='execution'):
     """
     Builds the Execution Report Summary sheet matching the exact business rules, date logic,
     and visual screenshot format:
@@ -865,7 +867,8 @@ def build_execution_summary_sheet(wb, execution_summary=None, filters_applied=No
     )
 
     # Row 1: Title
-    ws_sum.cell(row=1, column=1, value="HERO PORTAL — HDD EXECUTION REPORT SUMMARY").font = f_title
+    sum_title = "HERO PORTAL — BLOWING REPORT SUMMARY" if report_mode == 'blowing' else "HERO PORTAL — HDD EXECUTION REPORT SUMMARY"
+    ws_sum.cell(row=1, column=1, value=sum_title).font = f_title
     ws_sum.row_dimensions[1].height = 22
 
     # Row 2: Selected Report Date & Machine-Specific PTD

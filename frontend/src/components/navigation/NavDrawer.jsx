@@ -126,6 +126,7 @@ export const NavDrawer = ({ isOpen, isVisible = true, isMobileOpen, onClose }) =
       title: 'Reports',
       items: [
         { label: 'Execution Report', path: '/reports/execution', icon: LucideFileSpreadsheet, perm: 'reports.view' },
+        { label: 'Blowing Report', path: '/reports/blowing', icon: LucideFileSpreadsheet, perm: 'reports.view' },
       ]
     },
     {

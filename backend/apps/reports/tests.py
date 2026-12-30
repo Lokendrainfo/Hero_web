@@ -1186,6 +1186,190 @@ class TestPartnerExclusionTests(TestCase):
             self.assertIsNone(payload2)
 
 
+class BlowingReportTests(TestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+        from apps.reports.views import BlowingReportView
+        self.view = BlowingReportView.as_view()
+
+    def test_build_all_blowing_records_maps_fields_and_excludes_hdd_machines_and_test_partner(self):
+        from unittest.mock import patch, MagicMock
+        from apps.vendors.models import Vendor
+        from apps.machines.models import Machine
+        from apps.reports.services import build_all_blowing_records
+
+        v_valid = Vendor.objects.create(name='SHRIOM CONSTRUCTION', external_vendor_id='ext-blw-1')
+        # HDD machine in DB must NOT leak into Blowing Report
+        Machine.objects.create(serial_number='HDD-ONLY-999', machine_chassis_no='HDD-ONLY-999', name='HDD Rig', vendor=v_valid)
+
+        mock_client = MagicMock()
+        mock_client.get_vendors.return_value = {
+            'data': [
+                {'id': 'ext-blw-1', 'partnerName': 'SHRIOM CONSTRUCTION'},
+                {'id': 'ext-tp-0', 'partnerName': 'TEST PARTNER'},
+            ]
+        }
+        mock_client.get_tasks_by_vendor.side_effect = lambda vid: {
+            'data': [
+                {
+                    'id': 'blw-task-1',
+                    'taskCode': 'TASK-2026-72483',
+                    'displayName': 'NIMBI KALAN TO KHOJAS',
+                    'taskType': 'FIBER_BLOWING_TASK',
+                    'status': 'PARTIALLY_SAVED',
+                    'vendorId': 'ext-blw-1',
+                    'locationSnapshot': {'circle': 'RAJASTHAN', 'district': 'DIDWANA', 'blockName': 'MOLASAR'},
+                    'assigneeSnapshot': {'name': 'Mukesh Panday'},
+                    'taskExecution': {
+                        'fieldData': {
+                            'blowings': [
+                                {
+                                    'blowingNumber': '72483-BLO-001',
+                                    'blowingName': '72483-BLA-0001',
+                                    'cableType': 'OF24F-Armoured',
+                                    'ductNumber': 'Duct 1',
+                                    'direction': 'Bi-directional',
+                                    'taskStage': 'LOCKED',
+                                    'totalShotLength': 1855.1,
+                                    'userShotLength': 1853.0,
+                                    'blowingDetails': {
+                                        'drumNumber': 'OF24LA-B2423',
+                                        'blownCableLength': 1853.0,
+                                        'cableLengthUsed': 2179.0,
+                                        'startLengthImage': {'capturedAt': 1798289136766},
+                                        'endLengthImage': {'capturedAt': 1798289558000},
+                                    },
+                                },
+                                {
+                                    'blowingNumber': '72483-BLO-002',
+                                    'blowingName': '72483-BLA-0002',
+                                    'taskStage': 'DRAFT',
+                                    'totalShotLength': 1500.0,
+                                    'userShotLength': 700.0,
+                                    'blowingDetails': {
+                                        'drumNumber': 'OF24LA-B2424',
+                                        'startLengthImage': {'capturedAt': 1798289600000},
+                                    },
+                                },
+                            ]
+                        }
+                    },
+                },
+                {
+                    'id': 'hdd-task-ignored',
+                    'taskType': 'FIBER_TRENCHING_DUCTING_TASK',
+                    'status': 'PARTIALLY_SAVED',
+                    'vendorId': 'ext-blw-1',
+                },
+            ]
+        } if vid == 'ext-blw-1' else {'data': []}
+
+        with patch('apps.integrations.ilync_client.IlyncClient', return_value=mock_client):
+            dataset = build_all_blowing_records(force_refresh=True)
+
+        self.assertEqual(len(dataset['shots']), 2)
+        self.assertEqual(dataset['overall_summary']['total_meters'], 2553.0)
+        self.assertEqual([u['chassis_number'] for u in dataset['filter_options']['machines']], ['Mukesh Panday'])
+        self.assertNotIn('HDD-ONLY-999', [u['chassis_number'] for u in dataset['filter_options']['machines']])
+        completed_rec = [s for s in dataset['shots'] if s['status'] == 'COMPLETED'][0]
+        self.assertEqual(completed_rec['drum_number'], 'OF24LA-B2423')
+        self.assertEqual(completed_rec['cable_type'], 'OF24F-Armoured')
+        self.assertEqual(completed_rec['shot_meters'], 1853.0)
+
+    def test_blowing_report_view_rbac_json_and_excel_export(self):
+        from unittest.mock import patch
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import force_authenticate
+
+        User = get_user_model()
+        admin_user = User.objects.create_superuser(username='blw_admin', email='blw_admin@example.com', password='pw')
+        regular_user = User.objects.create_user(username='blw_user', email='blw_user@example.com', password='pw')
+
+        # 1. Unauthenticated -> 401/403
+        req_anon = self.factory.get('/api/v1/reports/blowing/')
+        self.assertIn(self.view(req_anon).status_code, (401, 403))
+
+        # 2. User without reports.view -> 403
+        req_unauth = self.factory.get('/api/v1/reports/blowing/')
+        force_authenticate(req_unauth, user=regular_user)
+        self.assertEqual(self.view(req_unauth).status_code, 403)
+
+        mock_ds = {
+            'shots': [
+                {
+                    'date': '2026-12-28',
+                    'circle': 'RAJASTHAN',
+                    'district': 'DIDWANA',
+                    'block': 'MOLASAR',
+                    'machine_id': 'TASK-2026-72483',
+                    'machine_pk': None,
+                    'machine_name': 'JC0100-AKODA',
+                    'chassis_number': 'Mukesh Panday',
+                    'shot_id': '72483-BLA-0001',
+                    'shot_serial': '72483-BLO-001',
+                    'shot_uid': 'blw-1_72483-BLO-001',
+                    'start_time': '10:00:00',
+                    'start_time_raw': '2026-12-28T10:00:00',
+                    'end_time': '11:00:00',
+                    'end_time_raw': '2026-12-28T11:00:00',
+                    'shot_meters': 1853.0,
+                    'daily_total_meters': 1853.0,
+                    'daily_shot_count': 1,
+                    'drum_number': 'OF24LA-B2423',
+                    'cable_type': 'OF24F-Armoured',
+                    'is_wip': False,
+                    'is_pending': False,
+                    'status': 'COMPLETED',
+                    'vendor_id': 'ext-blw-1',
+                    'vendor_name': 'SHRIOM CONSTRUCTION',
+                    '_task_id': 'blw-1',
+                    'shot_number': 1,
+                }
+            ],
+            'daily_summary': [],
+            'filter_options': {
+                'machines': [{
+                    'chassis_number': 'Mukesh Panday',
+                    'machine_id': 'TASK-2026-72483',
+                    'machine_pk': None,
+                    'machine_name': 'JC0100-AKODA',
+                    'vendor_id': 'ext-blw-1',
+                    'vendor_name': 'SHRIOM CONSTRUCTION',
+                    'circle': 'RAJASTHAN',
+                    'district': 'DIDWANA',
+                    'block': 'MOLASAR',
+                }],
+                'vendors': [{'id': 'ext-blw-1', 'name': 'SHRIOM CONSTRUCTION'}],
+                'circles': ['RAJASTHAN'],
+                'districts': ['DIDWANA'],
+                'blocks': ['MOLASAR'],
+            },
+            'overall_summary': {'total_shots': 1, 'total_meters': 1853.0, 'total_machines': 1, 'date_range': {'start': '2026-12-28', 'end': '2026-12-28'}},
+        }
+
+        with patch('apps.reports.services.build_all_blowing_records', return_value=mock_ds):
+            # 3. Admin JSON response
+            req_ok = self.factory.get('/api/v1/reports/blowing/?page=1&page_size=25')
+            force_authenticate(req_ok, user=admin_user)
+            res = self.view(req_ok)
+            self.assertEqual(res.status_code, 200)
+            data = res.data['data']
+            self.assertEqual(data['summary']['total_meters'], 1853.0)
+            self.assertEqual(data['execution_summary']['totals']['ptd_total'], 1853.0)
+            self.assertEqual(data['daily_machine_summary']['rows'][0]['machine'], 'Mukesh Panday')
+
+            # 4. Excel export
+            req_xl = self.factory.get('/api/v1/reports/blowing/?export=excel')
+            force_authenticate(req_xl, user=admin_user)
+            res_xl = self.view(req_xl)
+            self.assertEqual(res_xl.status_code, 200)
+            wb = openpyxl.load_workbook(io.BytesIO(res_xl.content))
+            self.assertIn("Today's Blowing", wb.sheetnames)
+            self.assertIn("All Historical Blowing", wb.sheetnames)
+            self.assertIn("Unit Daily Summary", wb.sheetnames)
+
+
+
 
 
 

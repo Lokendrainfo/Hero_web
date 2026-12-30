@@ -51,6 +51,7 @@ const FuelDashboard = lazyComponent(() => import('../pages/fuel/FuelDashboard'),
 const Refuel = lazyComponent(() => import('../pages/refuel/Refuel'), 'Refuel');
 const Reports = lazyComponent(() => import('../pages/reports/Reports'), 'Reports');
 const ExecutionReportPage = lazyComponent(() => import('../pages/reports/ExecutionReportPage'), 'ExecutionReportPage');
+const BlowingReportPage = lazyComponent(() => import('../pages/reports/BlowingReportPage'), 'BlowingReportPage');
 const EmailSchedulerPage = lazyComponent(() => import('../pages/reports/EmailSchedulerPage'), 'EmailSchedulerPage');
 const EmailDeliveryHistoryPage = lazyComponent(() => import('../pages/reports/EmailDeliveryHistoryPage'), 'EmailDeliveryHistoryPage');
 const Maintenance = lazyComponent(() => import('../pages/maintenance/Maintenance'), 'Maintenance');
@@ -163,6 +164,7 @@ export const AppRoutes = () => {
             <Route path="/refuel" element={<Refuel />} />
             <Route path="/reports" element={<Reports />} />
             <Route path="/reports/execution" element={<ExecutionReportPage />} />
+            <Route path="/reports/blowing" element={<PermissionRoute perm="reports.view"><BlowingReportPage /></PermissionRoute>} />
             <Route path="/reports/email-scheduler" element={<EmailSchedulerPage />} />
             <Route path="/reports/email-history" element={<EmailDeliveryHistoryPage />} />
             <Route path="/reports/hdd-shots" element={<Navigate to="/reports/execution" replace />} />
